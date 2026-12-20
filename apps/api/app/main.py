@@ -1,6 +1,9 @@
 import asyncio
 import contextlib
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -59,9 +62,21 @@ async def _periodic_provider_sync(interval_sec: int) -> None:
         await asyncio.sleep(interval_sec)
 
 
+def _run_migrations_sync() -> None:
+    api_root = Path(__file__).resolve().parent.parent
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=str(api_root),
+        check=True,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    interval = get_settings().provider_sync_interval_sec
+    settings = get_settings()
+    if settings.auto_migrate or settings.app_env == "production":
+        await asyncio.to_thread(_run_migrations_sync)
+    interval = settings.provider_sync_interval_sec
     task: asyncio.Task[None] | None = None
     if interval > 0:
         task = asyncio.create_task(_periodic_provider_sync(interval))

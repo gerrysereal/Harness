@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     web_fetch_max_bytes: int = 200_000
     web_search_url: str = "https://html.duckduckgo.com/html/"
     provider_sync_interval_sec: int = 300
+    auto_migrate: bool = False
 
     @property
     def async_database_url(self) -> str:
