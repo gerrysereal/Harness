@@ -1,0 +1,191 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+
+import { AuthResponse, apiFetch } from "@/lib/api";
+import { Locale, getMessages } from "@/lib/i18n";
+import { applyTheme, readInitialTheme } from "@/lib/theme";
+import { UserUsageSummary, formatLatencyMs, quotaPercent } from "@/lib/usage";
+
+export function UsageView() {
+  const router = useRouter();
+  const [data, setData] = useState<UserUsageSummary | null>(null);
+  const [csrf, setCsrf] = useState("");
+  const [locale, setLocale] = useState<Locale>("id");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const t = getMessages(locale);
+
+  useEffect(() => {
+    applyTheme(readInitialTheme());
+    let active = true;
+    (async () => {
+      try {
+        const [me, summary] = await Promise.all([
+          apiFetch<AuthResponse>("/auth/me"),
+          apiFetch<UserUsageSummary>("/usage/me"),
+        ]);
+        if (!active) return;
+        setCsrf(me.csrf_token);
+        setLocale(me.user.locale);
+        setData(summary);
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : "Error");
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (loading) {
+    return (
+      <main className="mx-auto max-w-3xl p-6 text-sm" style={{ color: "var(--ink-muted)" }}>
+        {t.loading}
+      </main>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <main className="mx-auto max-w-3xl p-6 text-sm">
+        <p style={{ color: "var(--danger)" }}>{error ?? "Unauthorized"}</p>
+        <Link href="/login" className="mt-3 inline-block underline" style={{ color: "var(--accent)" }}>
+          {t.loginSubmit}
+        </Link>
+      </main>
+    );
+  }
+
+  const pct = quotaPercent(data.today_tokens_used, data.daily_token_quota);
+
+  return (
+    <main className="mx-auto max-w-3xl space-y-6 px-5 py-8">
+      <header className="flex items-center justify-between border-b pb-4" style={{ borderColor: "var(--border)" }}>
+        <h1 className="text-lg font-semibold">{t.usageTitle}</h1>
+        <Link href="/" className="text-xs underline" style={{ color: "var(--accent)" }}>
+          {t.backToChat}
+        </Link>
+      </header>
+
+      <section
+        className="rounded-[var(--radius-md)] border p-4"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium">{t.dailyQuota}</span>
+          <span style={{ color: "var(--ink-muted)" }}>
+            {data.today_tokens_used.toLocaleString()} / {data.daily_token_quota.toLocaleString()} tok ({pct}%)
+          </span>
+        </div>
+        <div className="mt-2 h-2 overflow-hidden rounded" style={{ background: "var(--surface-muted)" }}>
+          <div className="h-full" style={{ width: `${pct}%`, background: "var(--accent)" }} />
+        </div>
+        <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total: {data.total_requests} req
+        </p>
+      </section>
+
+      <section
+        className="rounded-[var(--radius-md)] border p-4"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <h2 className="text-sm font-semibold">{t.byModelTitle}</h2>
+        {data.by_model.length === 0 ? (
+          <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t.emptyUsage}
+          </p>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b" style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}>
+                  <th className="py-1.5">Model</th>
+                  <th className="py-1.5">Req</th>
+                  <th className="py-1.5">In</th>
+                  <th className="py-1.5">Out</th>
+                  <th className="py-1.5">Avg</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.by_model.map((m) => (
+                  <tr key={m.model_id} className="border-b last:border-0" style={{ borderColor: "var(--border)" }}>
+                    <td className="py-2 font-mono">{m.model_id}</td>
+                    <td className="py-2">{m.requests}</td>
+                    <td className="py-2">{m.tokens_in}</td>
+                    <td className="py-2">{m.tokens_out}</td>
+                    <td className="py-2">{formatLatencyMs(m.avg_latency_ms)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section
+        className="rounded-[var(--radius-md)] border p-4"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <h2 className="text-sm font-semibold">{t.recentUsageTitle}</h2>
+        {data.recent.length === 0 ? (
+          <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t.emptyUsage}
+          </p>
+        ) : (
+          <ul className="mt-2 divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+            {data.recent.map((r) => (
+              <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span className="font-mono">{r.model_id}</span>
+                <span style={{ color: "var(--ink-muted)" }}>
+                  {r.tokens_in} in / {r.tokens_out} out · {formatLatencyMs(r.latency_ms)} · {r.status}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section
+        className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border p-4 text-xs"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <button
+          type="button"
+          onClick={async () => {
+            const exported = await apiFetch<Record<string, unknown>>("/users/me/export");
+            const blob = new Blob([JSON.stringify(exported, null, 2)], {
+              type: "application/json",
+            });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "harness-export.json";
+            a.click();
+            URL.revokeObjectURL(url);
+          }}
+          className="rounded-[var(--radius-sm)] border px-3 py-1.5 font-medium"
+          style={{ borderColor: "var(--border)", color: "var(--accent)" }}
+        >
+          {t.exportData}
+        </button>
+        <button
+          type="button"
+          onClick={async () => {
+            if (!window.confirm(t.confirmDelete)) return;
+            await apiFetch<void>("/users/me", { method: "DELETE", csrfToken: csrf });
+            router.push("/login");
+          }}
+          className="rounded-[var(--radius-sm)] border px-3 py-1.5 font-medium"
+          style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+        >
+          {t.deleteAccount}
+        </button>
+      </section>
+    </main>
+  );
+}

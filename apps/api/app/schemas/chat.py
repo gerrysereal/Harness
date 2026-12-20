@@ -1,0 +1,28 @@
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ModelPublic(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    display_name: str
+    provider_name: str | None = None
+    context_limit: int
+    max_output: int
+    temperature: float = 0.3
+    supports_tools: bool
+    concurrency_limit: int
+
+
+class ChatRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=100_000)
+    model_id: str | None = Field(default=None, max_length=120)
+
+
+class RegenerateRequest(BaseModel):
+    model_id: str | None = Field(default=None, max_length=120)
+
+
+class EditMessageRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=100_000)
+    model_id: str | None = Field(default=None, max_length=120)

@@ -1,0 +1,296 @@
+import time
+import uuid
+from collections.abc import AsyncIterator
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.capacity.limits import record_usage
+from app.capacity.queue import model_queue
+from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
+from app.chat.prompt import build_system_prompt
+from app.chat.provider import (
+    ChatProvider,
+    DeltaEvent,
+    DoneEvent,
+    ErrorEvent,
+    OpenAICompatibleProvider,
+    ReasoningDeltaEvent,
+    ToolCallDeltaEvent,
+)
+from app.chat.sse import format_sse
+from app.config import get_settings
+from app.files.context import build_attached_file_context
+from app.models import Conversation, Message, ModelConfig
+from app.models.user import utcnow
+from app.security.guard import GuardFinding, inspect_text
+from app.tools.runner import build_enabled_tool_schemas, execute_tool
+from app.tools.settings import get_guard_settings, get_tool_flags
+
+_default_provider = OpenAICompatibleProvider()
+
+
+def get_chat_provider() -> ChatProvider:
+    return _default_provider
+
+
+async def resolve_model(
+    db: AsyncSession, requested_id: str | None, fallback_id: str | None
+) -> ModelConfig:
+    target_id = requested_id or fallback_id
+    if target_id:
+        model = await db.scalar(
+            select(ModelConfig).where(ModelConfig.id == target_id, ModelConfig.enabled.is_(True))
+        )
+        if model is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Selected model is unavailable"
+            )
+        return model
+    model = await db.scalar(
+        select(ModelConfig)
+        .where(ModelConfig.enabled.is_(True))
+        .order_by(ModelConfig.display_name.asc())
+        .limit(1)
+    )
+    if model is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No enabled models configured",
+        )
+    return model
+
+
+async def load_active_messages(
+    db: AsyncSession, conv_id: uuid.UUID, user_id: uuid.UUID
+) -> list[Message]:
+    return list(
+        (
+            await db.scalars(
+                select(Message)
+                .where(
+                    Message.conversation_id == conv_id,
+                    Message.user_id == user_id,
+                    Message.is_active.is_(True),
+                )
+                .order_by(Message.created_at.asc())
+            )
+        ).all()
+    )
+
+
+async def generate_sse_reply(
+    db: AsyncSession,
+    conv: Conversation,
+    user_id: uuid.UUID,
+    model: ModelConfig,
+    provider: ChatProvider,
+) -> AsyncIterator[str]:
+    settings = get_settings()
+    guard_cfg = await get_guard_settings(db)
+    active_msgs = await load_active_messages(db, conv.id, user_id)
+    guard_findings: list[GuardFinding] = []
+    redacted_any = False
+    turns: list[ChatTurn] = []
+    for m in active_msgs:
+        if m.role == "user":
+            rep = inspect_text(
+                m.content,
+                direction="input",
+                redact_secrets=guard_cfg.redact_secrets,
+                check_injection=guard_cfg.injection_mode != "off",
+                block_injection=guard_cfg.injection_mode == "block",
+            )
+            if not rep.allowed:
+                yield format_sse(
+                    "guard",
+                    {"action": "block", "findings": [f.to_dict() for f in rep.findings]},
+                )
+                yield format_sse(
+                    "error",
+                    {"message": "Blocked by AI Guard: prompt injection detected."},
+                )
+                return
+            if rep.sanitized_text != m.content:
+                redacted_any = True
+            guard_findings.extend(rep.findings)
+            turns.append(ChatTurn(role=m.role, content=rep.sanitized_text))
+        else:
+            turns.append(ChatTurn(role=m.role, content=m.content))
+
+    usable_budget = max(
+        256, model.context_limit - model.max_output - settings.context_margin_tokens
+    )
+    file_context, seen_files = await build_attached_file_context(
+        db, conv.id, user_id, max_file_tokens=int(usable_budget * 0.4)
+    )
+    if file_context:
+        doc_rep = inspect_text(
+            file_context,
+            direction="document",
+            redact_secrets=guard_cfg.redact_secrets,
+            check_injection=guard_cfg.injection_mode != "off",
+            block_injection=False,
+        )
+        if doc_rep.sanitized_text != file_context:
+            redacted_any = True
+        guard_findings.extend(doc_rep.findings)
+        turns = [
+            ChatTurn(role="user", content=f"Berkas terlampir:\n{doc_rep.sanitized_text}"),
+            *turns,
+        ]
+
+    budget = fit_context_budget(
+        history=turns,
+        context_limit=model.context_limit,
+        max_output=model.max_output,
+        margin=settings.context_margin_tokens,
+        system_prompt=build_system_prompt(model.display_name, model.id),
+        model_id=model.id,
+    )
+    started = time.monotonic()
+    chunks: list[str] = []
+    prompt_tokens_final = budget.prompt_tokens
+    completion_tokens: int | None = None
+    finished_ok = False
+    had_error = False
+    convo_turns = list(budget.messages)
+    tool_flags = await get_tool_flags(db)
+    tools = (
+        build_enabled_tool_schemas(tool_flags, has_files=bool(seen_files))
+        if model.supports_tools
+        else None
+    )
+    ticket = model_queue.enqueue(model.id, model.concurrency_limit)
+    try:
+        async for pos in ticket.wait_positions():
+            yield format_sse("queued", {"position": pos, "model_id": model.id})
+        yield format_sse(
+            "meta",
+            {
+                "model_id": model.id,
+                "prompt_tokens": budget.prompt_tokens,
+                "budget_tokens": budget.budget_tokens,
+                "dropped_turns": budget.dropped_turns,
+                "summarized": budget.summarized,
+            },
+        )
+        if seen_files:
+            yield format_sse("context_files", {"files": [s.to_dict() for s in seen_files]})
+        if guard_findings:
+            yield format_sse(
+                "guard",
+                {
+                    "action": "redact" if redacted_any else "warn",
+                    "findings": [f.to_dict() for f in guard_findings],
+                },
+            )
+
+        for _round in range(3):
+            pending_calls: dict[int, dict[str, str]] = {}
+            round_deltas: list[str] = []
+            async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=tools):
+                if isinstance(ev, ReasoningDeltaEvent):
+                    yield format_sse("reasoning", {"content": ev.content})
+                elif isinstance(ev, DeltaEvent):
+                    round_deltas.append(ev.content)
+                    chunks.append(ev.content)
+                    yield format_sse("delta", {"content": ev.content})
+                elif isinstance(ev, ToolCallDeltaEvent):
+                    entry = pending_calls.setdefault(
+                        ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
+                    )
+                    if ev.call_id:
+                        entry["id"] = ev.call_id
+                    if ev.name:
+                        entry["name"] = ev.name
+                    entry["args"] += ev.arguments_delta
+                    yield format_sse(
+                        "tool_call",
+                        {
+                            "index": ev.index,
+                            "id": entry["id"] or None,
+                            "name": entry["name"] or None,
+                            "arguments_delta": ev.arguments_delta,
+                        },
+                    )
+                elif isinstance(ev, ErrorEvent):
+                    had_error = True
+                    yield format_sse("error", {"message": ev.message})
+                    return
+                elif isinstance(ev, DoneEvent):
+                    if ev.prompt_tokens is not None:
+                        prompt_tokens_final = ev.prompt_tokens
+                    if ev.completion_tokens is not None:
+                        completion_tokens = ev.completion_tokens
+            if not pending_calls or round_deltas:
+                break
+            for idx in sorted(pending_calls):
+                call = pending_calls[idx]
+                out, tool_seen = await execute_tool(
+                    db, user_id, conv.id, call["name"], call["args"], tool_flags
+                )
+                yield format_sse(
+                    "tool_result",
+                    {
+                        "name": call["name"],
+                        "seen": [s.to_dict() for s in tool_seen],
+                    },
+                )
+                convo_turns.append(
+                    ChatTurn(role="user", content=f"Hasil alat {call['name']}:\n{out}")
+                )
+        finished_ok = True
+    finally:
+        ticket.release()
+        latency_ms = int((time.monotonic() - started) * 1000)
+        full_text = "".join(chunks)
+        if full_text and guard_cfg.output_filter:
+            out_rep = inspect_text(
+                full_text,
+                direction="output",
+                redact_secrets=guard_cfg.redact_secrets,
+                check_injection=False,
+            )
+            full_text = out_rep.sanitized_text
+        if completion_tokens is not None:
+            tokens_out = completion_tokens
+        else:
+            tokens_out = count_tokens(full_text, model.id)
+        status_label = "ok" if finished_ok else ("error" if had_error else "cancelled")
+        assistant_msg: Message | None = None
+        if full_text:
+            assistant_msg = Message(
+                conversation_id=conv.id,
+                user_id=user_id,
+                role="assistant",
+                content=full_text,
+                token_count=tokens_out,
+                model_id=model.id,
+            )
+            conv.updated_at = utcnow()
+            db.add(assistant_msg)
+            await db.commit()
+            await db.refresh(assistant_msg)
+        if ticket.granted:
+            await record_usage(
+                db,
+                user_id=user_id,
+                conversation_id=conv.id,
+                model_id=model.id,
+                tokens_in=prompt_tokens_final,
+                tokens_out=tokens_out,
+                latency_ms=latency_ms,
+                status_label=status_label,
+            )
+        if finished_ok:
+            yield format_sse(
+                "done",
+                {
+                    "message_id": str(assistant_msg.id) if assistant_msg else None,
+                    "model_id": model.id,
+                    "token_count": tokens_out,
+                    "latency_ms": latency_ms,
+                },
+            )

@@ -1,0 +1,12 @@
+{
+  "name": "harness",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @harness/web dev",
+    "lint:web": "pnpm --filter @harness/web lint",
+    "typecheck:web": "pnpm --filter @harness/web typecheck",
+    "test:web": "pnpm --filter @harness/web test",
+    "build:web": "pnpm --filter @harness/web build"
+  }
+}

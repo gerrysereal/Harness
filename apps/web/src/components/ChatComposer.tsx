@@ -1,0 +1,212 @@
+"use client";
+
+import { ChangeEvent, FormEvent, KeyboardEvent, useState } from "react";
+
+import { IconArrowUp, IconPaperclip, IconStop } from "@/components/Icons";
+import { apiFetch } from "@/lib/api";
+import { ModelPublic } from "@/lib/chat";
+import { FileItem, uploadFileMultipart } from "@/lib/files";
+import { Messages } from "@/lib/i18n";
+
+const ACCEPT_ATTR =
+  ".txt,.md,.csv,.pdf,.docx,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.sql,.html,.css";
+
+interface ChatComposerProps {
+  convId: string;
+  csrf: string;
+  input: string;
+  onInputChange: (val: string) => void;
+  onSubmit: (e: FormEvent) => void;
+  onStop: () => void;
+  streaming: boolean;
+  models: ModelPublic[];
+  selectedModel: string;
+  onSelectModel: (id: string) => void;
+  attachedFiles: FileItem[];
+  onFilesChanged: () => void;
+  t: Messages;
+}
+
+export function ChatComposer({
+  convId,
+  csrf,
+  input,
+  onInputChange,
+  onSubmit,
+  onStop,
+  streaming,
+  models,
+  selectedModel,
+  onSelectModel,
+  attachedFiles,
+  onFilesChanged,
+  t,
+}: ChatComposerProps) {
+  const [uploading, setUploading] = useState(false);
+  const [fileErr, setFileErr] = useState<string | null>(null);
+
+  async function onPickFile(e: ChangeEvent<HTMLInputElement>) {
+    const picked = e.target.files?.[0];
+    e.target.value = "";
+    if (!picked) return;
+    setUploading(true);
+    setFileErr(null);
+    try {
+      const up = await uploadFileMultipart(picked, csrf);
+      await apiFetch<void>(`/conversations/${convId}/files/${up.id}`, {
+        method: "POST",
+        csrfToken: csrf,
+      });
+      onFilesChanged();
+    } catch (err) {
+      setFileErr(err instanceof Error ? err.message : "Upload error");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function onDetach(fileId: string) {
+    await apiFetch<void>(`/conversations/${convId}/files/${fileId}`, {
+      method: "DELETE",
+      csrfToken: csrf,
+    });
+    onFilesChanged();
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (input.trim() && !streaming && models.length > 0) {
+        onSubmit(e as unknown as FormEvent);
+      }
+    }
+  }
+
+  return (
+    <form
+      onSubmit={onSubmit}
+      className="w-full rounded-[var(--radius-lg)] border p-3 transition-colors focus-within:border-[var(--accent)]"
+      style={{
+        background: "var(--surface)",
+        borderColor: "var(--border-strong)",
+        boxShadow: "var(--shadow-composer)",
+      }}
+    >
+      {attachedFiles.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {attachedFiles.map((f) => (
+            <span
+              key={f.id}
+              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs"
+              style={{ background: "var(--surface-muted)", borderColor: "var(--border)" }}
+            >
+              <span className="max-w-40 truncate font-medium">{f.original_name}</span>
+              <span style={{ color: "var(--ink-muted)" }}>{f.total_tokens} tok</span>
+              <button
+                type="button"
+                onClick={() => void onDetach(f.id)}
+                aria-label={t.detach}
+                className="ml-0.5 rounded-full px-1 hover:opacity-70"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      <textarea
+        rows={2}
+        value={input}
+        onChange={(e) => onInputChange(e.target.value)}
+        onKeyDown={onKeyDown}
+        placeholder={t.composerPlaceholder}
+        className="max-h-44 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-6 outline-none placeholder:text-[var(--ink-muted)]"
+      />
+
+      {fileErr && (
+        <p className="mt-1 px-1.5 text-xs" style={{ color: "var(--danger)" }}>
+          {fileErr}
+        </p>
+      )}
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={selectedModel}
+            onChange={(e) => onSelectModel(e.target.value)}
+            disabled={models.length === 0 || streaming}
+            className="rounded-full border px-3 py-1.5 text-xs font-medium outline-none transition"
+            style={{
+              background: "var(--surface-muted)",
+              borderColor: "var(--border)",
+              color: "var(--ink)",
+            }}
+          >
+            {models.length === 0 ? (
+              <option value="">{t.noModels}</option>
+            ) : (
+              Object.entries(
+                models.reduce<Record<string, ModelPublic[]>>((acc, m) => {
+                  const group = m.provider_name || "Models";
+                  (acc[group] ??= []).push(m);
+                  return acc;
+                }, {}),
+              ).map(([group, items]) => (
+                <optgroup key={group} label={group}>
+                  {items.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.display_name}
+                    </option>
+                  ))}
+                </optgroup>
+              ))
+            )}
+          </select>
+
+          <label
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
+            style={{
+              background: "var(--surface-muted)",
+              borderColor: "var(--border)",
+              color: "var(--ink-muted)",
+            }}
+          >
+            <IconPaperclip className="h-3.5 w-3.5" />
+            <span>{uploading ? t.uploading : t.attachFile}</span>
+            <input
+              type="file"
+              accept={ACCEPT_ATTR}
+              disabled={uploading}
+              onChange={onPickFile}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {streaming ? (
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label={t.stop}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full transition hover:opacity-90"
+            style={{ background: "var(--danger)", color: "#fff" }}
+          >
+            <IconStop className="h-4 w-4" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            aria-label={t.send}
+            disabled={!input.trim() || models.length === 0}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full transition hover:opacity-90 disabled:opacity-35"
+            style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+          >
+            <IconArrowUp className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}

@@ -1,0 +1,257 @@
+import json
+import time
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.capacity.limits import enforce_user_capacity, record_usage
+from app.capacity.queue import model_queue
+from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
+from app.chat.provider import ChatProvider, DeltaEvent, DoneEvent, ErrorEvent
+from app.chat.service import get_chat_provider, resolve_model
+from app.chat.sse import SSE_HEADERS, stream_with_keepalive
+from app.config import get_settings
+from app.db import get_db
+from app.models import ModelConfig, User
+from app.schemas.openai_v1 import OpenAIChatRequest
+from app.security.api_keys import get_api_key_user
+from app.security.guard import inspect_text
+from app.tools.settings import get_guard_settings
+
+router = APIRouter(prefix="/v1", tags=["openai-v1"])
+
+
+@router.get("/models")
+async def v1_list_models(
+    _user: User = Depends(get_api_key_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    rows = (
+        await db.scalars(
+            select(ModelConfig)
+            .where(ModelConfig.enabled.is_(True))
+            .order_by(ModelConfig.display_name.asc())
+        )
+    ).all()
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": m.id,
+                "object": "model",
+                "created": int(m.created_at.timestamp()),
+                "owned_by": "harness",
+            }
+            for m in rows
+        ],
+    }
+
+
+def _build_turns(payload: OpenAIChatRequest, model: ModelConfig) -> tuple[list[ChatTurn], int]:
+    settings = get_settings()
+    sys_parts = [m.content for m in payload.messages if m.role == "system"]
+    history = [
+        ChatTurn(role=m.role, content=m.content) for m in payload.messages if m.role != "system"
+    ]
+    if not history:
+        history = [ChatTurn(role="user", content=sys_parts[-1])]
+    system_prompt = "\n\n".join(sys_parts) if sys_parts else None
+    budget = (
+        fit_context_budget(
+            history=history,
+            context_limit=model.context_limit,
+            max_output=min(payload.max_tokens or model.max_output, model.max_output),
+            margin=settings.context_margin_tokens,
+            system_prompt=system_prompt,
+            model_id=model.id,
+        )
+        if system_prompt
+        else fit_context_budget(
+            history=history,
+            context_limit=model.context_limit,
+            max_output=min(payload.max_tokens or model.max_output, model.max_output),
+            margin=settings.context_margin_tokens,
+            model_id=model.id,
+        )
+    )
+    return budget.messages, budget.prompt_tokens
+
+
+@router.post("/chat/completions", response_model=None)
+async def v1_chat_completions(
+    payload: OpenAIChatRequest,
+    request: Request,
+    user: User = Depends(get_api_key_user),
+    db: AsyncSession = Depends(get_db),
+    provider: ChatProvider = Depends(get_chat_provider),
+) -> StreamingResponse | JSONResponse:
+    await enforce_user_capacity(db, user)
+    model = await resolve_model(db, payload.model, None)
+    guard_cfg = await get_guard_settings(db)
+    raw_turns, prompt_est = _build_turns(payload, model)
+    turns: list[ChatTurn] = []
+    for t in raw_turns:
+        if t.role == "user":
+            rep = inspect_text(
+                t.content,
+                direction="input",
+                redact_secrets=guard_cfg.redact_secrets,
+                check_injection=guard_cfg.injection_mode != "off",
+                block_injection=guard_cfg.injection_mode == "block",
+            )
+            if not rep.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Blocked by AI Guard: prompt injection detected",
+                )
+            turns.append(ChatTurn(role=t.role, content=rep.sanitized_text))
+        else:
+            turns.append(t)
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created_ts = int(time.time())
+
+    if payload.stream:
+        async def _sse_source() -> AsyncIterator[str]:
+            started = time.monotonic()
+            chunks: list[str] = []
+            tokens_in = prompt_est
+            tokens_out_reported: int | None = None
+            status_label = "cancelled"
+            ticket = model_queue.enqueue(model.id, model.concurrency_limit)
+            try:
+                async for _pos in ticket.wait_positions():
+                    pass
+                async for ev in provider.stream_chat(model=model, messages=turns):
+                    if isinstance(ev, DeltaEvent):
+                        chunks.append(ev.content)
+                        chunk_obj = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": model.id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": ev.content},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
+                    elif isinstance(ev, ErrorEvent):
+                        status_label = "error"
+                        yield f"data: {json.dumps({'error': {'message': ev.message}})}\n\n"
+                        return
+                    elif isinstance(ev, DoneEvent):
+                        if ev.prompt_tokens is not None:
+                            tokens_in = ev.prompt_tokens
+                        if ev.completion_tokens is not None:
+                            tokens_out_reported = ev.completion_tokens
+                status_label = "ok"
+                final_obj = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model.id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(final_obj)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                ticket.release()
+                if ticket.granted:
+                    full_text = "".join(chunks)
+                    t_out = (
+                        tokens_out_reported
+                        if tokens_out_reported is not None
+                        else count_tokens(full_text, model.id)
+                    )
+                    await record_usage(
+                        db,
+                        user_id=user.id,
+                        model_id=model.id,
+                        tokens_in=tokens_in,
+                        tokens_out=t_out,
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        status_label=status_label,
+                        source="api",
+                    )
+
+        wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
+        return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
+
+    # Non-streaming completion using the same FIFO queue & usage accounting
+    started = time.monotonic()
+    chunks: list[str] = []
+    tokens_in = prompt_est
+    tokens_out_reported: int | None = None
+    ticket = model_queue.enqueue(model.id, model.concurrency_limit)
+    try:
+        async for _pos in ticket.wait_positions():
+            pass
+        async for ev in provider.stream_chat(model=model, messages=turns):
+            if isinstance(ev, DeltaEvent):
+                chunks.append(ev.content)
+            elif isinstance(ev, ErrorEvent):
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=ev.message)
+            elif isinstance(ev, DoneEvent):
+                if ev.prompt_tokens is not None:
+                    tokens_in = ev.prompt_tokens
+                if ev.completion_tokens is not None:
+                    tokens_out_reported = ev.completion_tokens
+    finally:
+        ticket.release()
+        if ticket.granted:
+            full_text = "".join(chunks)
+            t_out = (
+                tokens_out_reported
+                if tokens_out_reported is not None
+                else count_tokens(full_text, model.id)
+            )
+            await record_usage(
+                db,
+                user_id=user.id,
+                model_id=model.id,
+                tokens_in=tokens_in,
+                tokens_out=t_out,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                status_label="ok",
+                source="api",
+            )
+
+    content = "".join(chunks)
+    if content and guard_cfg.output_filter:
+        content = inspect_text(
+            content,
+            direction="output",
+            redact_secrets=guard_cfg.redact_secrets,
+            check_injection=False,
+        ).sanitized_text
+    final_out = (
+        tokens_out_reported if tokens_out_reported is not None else count_tokens(content, model.id)
+    )
+    return JSONResponse(
+        {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created_ts,
+            "model": model.id,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": tokens_in,
+                "completion_tokens": final_out,
+                "total_tokens": tokens_in + final_out,
+            },
+        }
+    )

@@ -1,0 +1,538 @@
+"use client";
+
+import Link from "next/link";
+import { FormEvent, useCallback, useEffect, useState } from "react";
+
+import { AdminProvidersTab } from "@/components/AdminProvidersTab";
+import { HarnessMark, IconTrash } from "@/components/Icons";
+import {
+  AdminGuardSettings,
+  AdminModel,
+  AdminProvider,
+  AdminToolFlags,
+  AdminUsage,
+  AdminUser,
+} from "@/lib/admin";
+import { AuthResponse, apiFetch } from "@/lib/api";
+import { Locale, getMessages } from "@/lib/i18n";
+import { applyTheme, readInitialTheme } from "@/lib/theme";
+
+export function AdminView() {
+  const [tab, setTab] = useState<"providers" | "models" | "users" | "tools" | "usage">("providers");
+  const [csrf, setCsrf] = useState("");
+  const [locale, setLocale] = useState<Locale>("id");
+  const [providers, setProviders] = useState<AdminProvider[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [models, setModels] = useState<AdminModel[]>([]);
+  const [tools, setTools] = useState<AdminToolFlags>({
+    calculator: false,
+    web_fetch: false,
+    web_search: false,
+  });
+  const [guard, setGuard] = useState<AdminGuardSettings>({
+    redact_secrets: true,
+    injection_mode: "warn",
+    output_filter: true,
+  });
+  const [usage, setUsage] = useState<AdminUsage | null>(null);
+  const [mId, setMId] = useState("");
+  const [mName, setMName] = useState("");
+  const [mUrl, setMUrl] = useState("http://127.0.0.1:11434/v1");
+  const [mKey, setMKey] = useState("");
+  const [mCtx, setMCtx] = useState(16384);
+  const [mTools, setMTools] = useState(true);
+  const [discovered, setDiscovered] = useState<string[]>([]);
+  const [discovering, setDiscovering] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const t = getMessages(locale);
+
+  useEffect(() => {
+    applyTheme(readInitialTheme());
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const [p, u, m, g, tf, gs] = await Promise.all([
+      apiFetch<AdminProvider[]>("/admin/providers"),
+      apiFetch<AdminUser[]>("/admin/users"),
+      apiFetch<AdminModel[]>("/admin/models"),
+      apiFetch<AdminUsage>("/admin/usage"),
+      apiFetch<AdminToolFlags>("/admin/tools"),
+      apiFetch<AdminGuardSettings>("/admin/guard"),
+    ]);
+    setProviders(p);
+    setUsers(u);
+    setModels(m);
+    setUsage(g);
+    setTools(tf);
+    setGuard(gs);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const me = await apiFetch<AuthResponse>("/auth/me");
+        if (!active) return;
+        setCsrf(me.csrf_token);
+        setLocale(me.user.locale);
+        await loadAll();
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : "Forbidden");
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadAll]);
+
+  async function onDiscover() {
+    setDiscovering(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ models: string[] }>("/admin/models/discover", {
+        method: "POST",
+        csrfToken: csrf,
+        body: JSON.stringify({ base_url: mUrl.trim(), api_key: mKey.trim() }),
+      });
+      setDiscovered(res.models);
+      if (res.models[0] && !mId) {
+        setMId(res.models[0]);
+        if (!mName) setMName(res.models[0]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Discover failed");
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  async function onAddModel(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch<AdminModel>("/admin/models", {
+        method: "POST",
+        csrfToken: csrf,
+        body: JSON.stringify({
+          id: mId.trim(),
+          display_name: mName.trim(),
+          base_url: mUrl.trim(),
+          api_key: mKey.trim(),
+          context_limit: mCtx,
+          supports_tools: mTools,
+        }),
+      });
+      setMId("");
+      setMName("");
+      setMKey("");
+      setDiscovered([]);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save model");
+    }
+  }
+
+  async function onToggleModel(m: AdminModel) {
+    await apiFetch<AdminModel>(`/admin/models/${encodeURIComponent(m.id)}`, {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ enabled: !m.enabled }),
+    });
+    await loadAll();
+  }
+
+  async function onDeleteModel(m: AdminModel) {
+    await apiFetch<void>(`/admin/models/${encodeURIComponent(m.id)}`, {
+      method: "DELETE",
+      csrfToken: csrf,
+    });
+    await loadAll();
+  }
+
+  async function onToggleUser(u: AdminUser) {
+    await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ is_active: !u.is_active }),
+    });
+    await loadAll();
+  }
+
+  async function onToggleTool(key: keyof AdminToolFlags) {
+    const updated = await apiFetch<AdminToolFlags>("/admin/tools", {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ [key]: !tools[key] }),
+    });
+    setTools(updated);
+  }
+
+  async function onUpdateGuard(patch: Partial<AdminGuardSettings>) {
+    const updated = await apiFetch<AdminGuardSettings>("/admin/guard", {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify(patch),
+    });
+    setGuard(updated);
+  }
+
+  if (loading) {
+    return (
+      <main className="mx-auto max-w-4xl p-8 text-sm" style={{ color: "var(--ink-muted)" }}>
+        {t.loading}
+      </main>
+    );
+  }
+
+  return (
+    <main className="mx-auto max-w-4xl space-y-6 px-5 py-8">
+      <header
+        className="flex items-center justify-between border-b pb-4"
+        style={{ borderColor: "var(--border)" }}
+      >
+        <div className="flex items-center gap-2.5">
+          <HarnessMark className="h-7 w-7" />
+          <h1 className="text-lg font-semibold tracking-tight">{t.adminTitle}</h1>
+        </div>
+        <Link
+          href="/"
+          className="rounded-xl border px-3 py-1.5 text-xs font-medium transition hover:bg-[var(--surface-muted)]"
+          style={{ borderColor: "var(--border)", color: "var(--accent)" }}
+        >
+          {t.backToChat}
+        </Link>
+      </header>
+
+      {error && (
+        <div
+          className="rounded-xl border px-4 py-3 text-sm"
+          style={{ background: "var(--danger-soft)", borderColor: "var(--danger)", color: "var(--danger)" }}
+        >
+          {error}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2 text-xs">
+        {(["providers", "models", "users", "tools", "usage"] as const).map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className="rounded-full border px-4 py-1.5 font-medium transition"
+            style={{
+              borderColor: tab === key ? "var(--accent)" : "var(--border)",
+              background: tab === key ? "var(--accent)" : "var(--surface)",
+              color: tab === key ? "var(--accent-ink)" : "var(--ink-muted)",
+            }}
+          >
+            {key === "providers"
+              ? t.providersTab
+              : key === "models"
+                ? t.modelsTab
+                : key === "users"
+                  ? t.usersTab
+                  : key === "tools"
+                    ? t.toolsTab
+                    : t.usageTab}
+          </button>
+        ))}
+      </div>
+
+      {tab === "providers" && (
+        <AdminProvidersTab
+          csrf={csrf}
+          providers={providers}
+          onChanged={loadAll}
+          onError={setError}
+          t={t}
+        />
+      )}
+
+      {tab === "models" && (
+        <section className="space-y-4">
+          <form
+            onSubmit={onAddModel}
+            className="grid gap-3 rounded-2xl border p-5 text-xs sm:grid-cols-2"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border)",
+              boxShadow: "var(--shadow-composer)",
+            }}
+          >
+            <input
+              required
+              value={mUrl}
+              onChange={(e) => setMUrl(e.target.value)}
+              placeholder="Base URL (e.g. https://.../v1)"
+              className="rounded-xl border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            />
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={mKey}
+                onChange={(e) => setMKey(e.target.value)}
+                placeholder="API Key (optional)"
+                className="flex-1 rounded-xl border px-3 py-2 outline-none focus:border-[var(--accent)]"
+                style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+              />
+              <button
+                type="button"
+                disabled={discovering}
+                onClick={() => void onDiscover()}
+                className="shrink-0 rounded-xl border px-3 py-2 font-medium transition hover:border-[var(--accent)]"
+                style={{ background: "var(--surface-muted)", borderColor: "var(--border)", color: "var(--accent)" }}
+              >
+                {discovering ? "..." : t.discoverModels}
+              </button>
+            </div>
+
+            {discovered.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 sm:col-span-2">
+                {discovered.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setMId(id);
+                      if (!mName) setMName(id);
+                    }}
+                    className="rounded-full border px-2.5 py-1 font-mono text-[11px] transition hover:border-[var(--accent)]"
+                    style={{
+                      background: mId === id ? "var(--accent-soft)" : "var(--surface-muted)",
+                      borderColor: mId === id ? "var(--accent)" : "var(--border)",
+                    }}
+                  >
+                    {id}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <input
+              required
+              value={mId}
+              onChange={(e) => setMId(e.target.value)}
+              placeholder="Model ID exact (e.g. qwen3-coder:30b)"
+              className="rounded-xl border px-3 py-2 font-mono outline-none focus:border-[var(--accent)]"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            />
+            <input
+              required
+              value={mName}
+              onChange={(e) => setMName(e.target.value)}
+              placeholder="Display name (e.g. Qwen3 Coder 30B)"
+              className="rounded-xl border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            />
+            <div className="flex items-center gap-3 sm:col-span-2">
+              <label className="flex items-center gap-2">
+                <span style={{ color: "var(--ink-muted)" }}>Context</span>
+                <input
+                  type="number"
+                  min={512}
+                  value={mCtx}
+                  onChange={(e) => setMCtx(Number(e.target.value) || 8192)}
+                  className="w-24 rounded-xl border px-2.5 py-1.5 font-mono"
+                  style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                />
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={mTools}
+                  onChange={(e) => setMTools(e.target.checked)}
+                />
+                <span>Tools</span>
+              </label>
+              <button
+                type="submit"
+                className="ml-auto rounded-xl px-5 py-2 font-semibold transition hover:opacity-90"
+                style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+              >
+                {t.addModel}
+              </button>
+            </div>
+          </form>
+
+          <ul className="space-y-2.5 text-xs">
+            {models.map((m) => (
+              <li
+                key={m.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4"
+                style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <div>
+                  <p className="text-sm font-semibold">
+                    {m.display_name}{" "}
+                    <span className="font-mono text-xs font-normal" style={{ color: "var(--ink-muted)" }}>
+                      ({m.id})
+                    </span>
+                  </p>
+                  <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
+                    {m.base_url} · ctx {m.context_limit} · conc {m.concurrency_limit}
+                    {m.supports_tools ? " · tools" : ""}
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void onToggleModel(m)}
+                    className="rounded-lg border px-3 py-1 font-medium"
+                    style={{
+                      borderColor: "var(--border)",
+                      color: m.enabled ? "var(--ink-muted)" : "var(--ok)",
+                    }}
+                  >
+                    {m.enabled ? t.disable : t.enable}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteModel(m)}
+                    aria-label={t.deleteLabel}
+                    className="rounded-lg p-1.5 transition hover:bg-[var(--danger-soft)]"
+                    style={{ color: "var(--danger)" }}
+                  >
+                    <IconTrash className="h-4 w-4" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {tab === "users" && (
+        <ul className="space-y-2.5 text-xs">
+          {users.map((u) => (
+            <li
+              key={u.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-4"
+              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              <div>
+                <p className="text-sm font-medium">
+                  {u.display_name} ({u.email}) · <span className="uppercase">{u.role}</span>
+                </p>
+                <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
+                  {u.today_tokens_used.toLocaleString()} / {u.daily_token_quota.toLocaleString()} tok · {u.rate_limit_rpm} rpm
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void onToggleUser(u)}
+                className="rounded-lg border px-3 py-1 font-medium"
+                style={{
+                  borderColor: "var(--border)",
+                  color: u.is_active ? "var(--danger)" : "var(--ok)",
+                }}
+              >
+                {u.is_active ? t.disable : t.enable}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {tab === "tools" && (
+        <div className="space-y-6">
+          <ul className="space-y-2.5 text-xs">
+            {(
+              [
+                ["calculator", t.toolCalculator],
+                ["web_fetch", t.toolWebFetch],
+                ["web_search", t.toolWebSearch],
+              ] as const
+            ).map(([key, label]) => (
+              <li
+                key={key}
+                className="flex items-center justify-between rounded-2xl border p-4"
+                style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <span className="text-sm font-medium">{label}</span>
+                <button
+                  type="button"
+                  onClick={() => void onToggleTool(key)}
+                  className="rounded-lg border px-3 py-1 font-medium"
+                  style={{
+                    borderColor: "var(--border)",
+                    color: tools[key] ? "var(--danger)" : "var(--ok)",
+                  }}
+                >
+                  {tools[key] ? t.disable : t.enable}
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          <section
+            className="space-y-3 rounded-2xl border p-5 text-xs"
+            style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+          >
+            <div>
+              <h2 className="text-sm font-semibold">Lightweight AI Guard</h2>
+              <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
+                Berlaku otomatis untuk chat web, `/v1/chat/completions`, dan API mandiri `POST /v1/guard/check`.
+              </p>
+            </div>
+            <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <span className="font-medium">Sensor rahasia & PII (API key, JWT, private key, kartu)</span>
+              <button
+                type="button"
+                onClick={() => void onUpdateGuard({ redact_secrets: !guard.redact_secrets })}
+                className="rounded-lg border px-3 py-1 font-medium"
+                style={{ borderColor: "var(--border)", color: guard.redact_secrets ? "var(--ok)" : "var(--ink-muted)" }}
+              >
+                {guard.redact_secrets ? "ON" : "OFF"}
+              </button>
+            </div>
+            <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <span className="font-medium">Deteksi Prompt Injection (ID & EN)</span>
+              <select
+                value={guard.injection_mode}
+                onChange={(e) =>
+                  void onUpdateGuard({
+                    injection_mode: e.target.value as AdminGuardSettings["injection_mode"],
+                  })
+                }
+                className="rounded-lg border px-2.5 py-1 font-medium"
+                style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+              >
+                <option value="off">Off</option>
+                <option value="warn">Warn (peringatan)</option>
+                <option value="block">Block (tolak otomatis)</option>
+              </select>
+            </div>
+            <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <span className="font-medium">Filter Output (cegah bocornya secret & system prompt)</span>
+              <button
+                type="button"
+                onClick={() => void onUpdateGuard({ output_filter: !guard.output_filter })}
+                className="rounded-lg border px-3 py-1 font-medium"
+                style={{ borderColor: "var(--border)", color: guard.output_filter ? "var(--ok)" : "var(--ink-muted)" }}
+              >
+                {guard.output_filter ? "ON" : "OFF"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {tab === "usage" && usage && (
+        <section
+          className="rounded-2xl border p-5 text-sm"
+          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <p className="font-medium">
+            Users: {usage.active_users}/{usage.total_users} · Requests: {usage.total_requests} ·
+            Tokens: {usage.total_tokens_in.toLocaleString()} in /{" "}
+            {usage.total_tokens_out.toLocaleString()} out
+          </p>
+        </section>
+      )}
+    </main>
+  );
+}

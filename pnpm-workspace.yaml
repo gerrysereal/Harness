@@ -1,0 +1,9 @@
+packages:
+  - "apps/web"
+
+allowBuilds:
+  esbuild: true
+  sharp: false
+  unrs-resolver: false
+
+

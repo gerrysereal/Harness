@@ -1,0 +1,446 @@
+"use client";
+
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+
+import { ChatComposer } from "@/components/ChatComposer";
+import { ContextSeenCard } from "@/components/ContextSeenCard";
+import {
+  HarnessMark,
+  IconCheck,
+  IconCopy,
+  IconEdit,
+  IconRefresh,
+  IconSidebar,
+} from "@/components/Icons";
+import { MarkdownView } from "@/components/MarkdownView";
+import { apiFetch } from "@/lib/api";
+import { ChatMeta, MessageItem, ModelPublic, streamSsePost } from "@/lib/chat";
+import { FileItem, SeenFileRecord } from "@/lib/files";
+import { Messages } from "@/lib/i18n";
+
+interface ChatPanelProps {
+  convId: string;
+  convTitle: string;
+  csrf: string;
+  models: ModelPublic[];
+  selectedModel: string;
+  onSelectModel: (id: string) => void;
+  onActivity: () => void;
+  onToggleSidebar: () => void;
+  t: Messages;
+}
+
+export function ChatPanel({
+  convId,
+  convTitle,
+  csrf,
+  models,
+  selectedModel,
+  onSelectModel,
+  onActivity,
+  onToggleSidebar,
+  t,
+}: ChatPanelProps) {
+  const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [input, setInput] = useState("");
+  const [streamingText, setStreamingText] = useState("");
+  const [reasoningText, setReasoningText] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [meta, setMeta] = useState<ChatMeta | null>(null);
+  const [queuePos, setQueuePos] = useState<number>(0);
+  const [attachedFiles, setAttachedFiles] = useState<FileItem[]>([]);
+  const [seenFiles, setSeenFiles] = useState<SeenFileRecord[]>([]);
+  const [guardNotice, setGuardNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  const loadFiles = useCallback(async () => {
+    const list = await apiFetch<FileItem[]>(`/conversations/${convId}/files`).catch(() => []);
+    setAttachedFiles(list);
+  }, [convId]);
+
+  useEffect(() => {
+    let active = true;
+    setError(null);
+    setMeta(null);
+    setSeenFiles([]);
+    setGuardNotice(null);
+    setReasoningText("");
+    apiFetch<MessageItem[]>(`/conversations/${convId}/messages`)
+      .then((rows) => active && setMessages(rows))
+      .catch((e: unknown) => active && setError(e instanceof Error ? e.message : "Error"));
+    void loadFiles();
+    return () => {
+      active = false;
+      abortRef.current?.abort();
+    };
+  }, [convId, loadFiles]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, streamingText]);
+
+  async function runStream(path: string, body: Record<string, unknown>) {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setStreaming(true);
+    setStreamingText("");
+    setReasoningText("");
+    setQueuePos(0);
+    setSeenFiles([]);
+    setGuardNotice(null);
+    setError(null);
+    let acc = "";
+    let accReasoning = "";
+    try {
+      await streamSsePost(path, body, {
+        csrfToken: csrf,
+        signal: ctrl.signal,
+        onEvent(ev) {
+          if (ev.event === "queued" && typeof ev.data.position === "number") {
+            setQueuePos(ev.data.position);
+          } else if (ev.event === "meta") {
+            setQueuePos(0);
+            setMeta(ev.data as unknown as ChatMeta);
+          } else if (ev.event === "context_files" && Array.isArray(ev.data.files)) {
+            setSeenFiles(ev.data.files as SeenFileRecord[]);
+          } else if (ev.event === "guard" && Array.isArray(ev.data.findings)) {
+            const rules = (ev.data.findings as Array<{ rule?: string }>)
+              .map((f) => f.rule)
+              .filter(Boolean)
+              .join(", ");
+            setGuardNotice(`AI Guard (${String(ev.data.action ?? "warn")}): ${rules}`);
+          } else if (ev.event === "tool_result" && Array.isArray(ev.data.seen)) {
+            setSeenFiles((prev) => [...prev, ...(ev.data.seen as SeenFileRecord[])]);
+          } else if (ev.event === "reasoning" && typeof ev.data.content === "string") {
+            setQueuePos(0);
+            accReasoning += ev.data.content;
+            setReasoningText(accReasoning);
+          } else if (ev.event === "delta" && typeof ev.data.content === "string") {
+            setQueuePos(0);
+            acc += ev.data.content;
+            setStreamingText(acc);
+          } else if (ev.event === "error" && typeof ev.data.message === "string") {
+            setError(ev.data.message);
+          }
+        },
+      });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        setError(err instanceof Error ? err.message : "Stream error");
+      }
+    } finally {
+      setStreaming(false);
+      setStreamingText("");
+      setQueuePos(0);
+      const fresh = await apiFetch<MessageItem[]>(`/conversations/${convId}/messages`).catch(
+        () => null,
+      );
+      if (fresh) setMessages(fresh);
+      onActivity();
+    }
+  }
+
+  function sendText(raw: string) {
+    const text = raw.trim();
+    if (!text || streaming) return;
+    setInput("");
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `tmp-${Date.now()}`,
+        conversation_id: convId,
+        role: "user",
+        content: text,
+        token_count: 0,
+        model_id: selectedModel || null,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+    void runStream(`/conversations/${convId}/chat`, {
+      content: text,
+      model_id: selectedModel || undefined,
+    });
+  }
+
+  function onSend(e: FormEvent) {
+    e.preventDefault();
+    sendText(input);
+  }
+
+  const isEmpty = messages.length === 0 && !streaming;
+  const composerNode = (
+    <ChatComposer
+      convId={convId}
+      csrf={csrf}
+      input={input}
+      onInputChange={setInput}
+      onSubmit={onSend}
+      onStop={() => abortRef.current?.abort()}
+      streaming={streaming}
+      models={models}
+      selectedModel={selectedModel}
+      onSelectModel={onSelectModel}
+      attachedFiles={attachedFiles}
+      onFilesChanged={() => void loadFiles()}
+      t={t}
+    />
+  );
+
+  return (
+    <div className="flex h-full flex-col">
+      <header
+        className="flex h-13 shrink-0 items-center justify-between gap-3 border-b px-4"
+        style={{ borderColor: "var(--border)" }}
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            className="rounded-lg p-1.5 transition hover:bg-[var(--surface-muted)]"
+            style={{ color: "var(--ink-muted)" }}
+            aria-label="Toggle sidebar"
+          >
+            <IconSidebar className="h-4.5 w-4.5" />
+          </button>
+          <span className="truncate text-sm font-medium">{convTitle}</span>
+        </div>
+        {meta && (
+          <span
+            className="shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[11px]"
+            style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
+          >
+            {meta.prompt_tokens} / {meta.budget_tokens} tok
+          </span>
+        )}
+      </header>
+
+      {isEmpty ? (
+        <div className="flex flex-1 flex-col items-center justify-center px-4 pb-16">
+          <div className="w-full max-w-2xl space-y-6">
+            <div className="flex flex-col items-center text-center">
+              <HarnessMark className="h-11 w-11 shadow-sm" />
+              <h2 className="mt-4 text-2xl font-semibold tracking-tight">{t.welcomeGreeting}</h2>
+              <p className="mt-1.5 max-w-md text-sm" style={{ color: "var(--ink-muted)" }}>
+                {t.welcomeSub}
+              </p>
+            </div>
+            {composerNode}
+            <div className="grid gap-2 sm:grid-cols-3">
+              {[t.starter1, t.starter2, t.starter3].map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={models.length === 0}
+                  onClick={() => sendText(prompt)}
+                  className="rounded-xl border p-3 text-left text-xs leading-relaxed transition hover:border-[var(--accent)] disabled:opacity-45"
+                  style={{
+                    background: "var(--surface)",
+                    borderColor: "var(--border)",
+                    color: "var(--ink-muted)",
+                  }}
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex-1 overflow-y-auto px-4 pb-8 pt-6">
+            <div className="mx-auto max-w-3xl space-y-6">
+              <ContextSeenCard records={seenFiles} t={t} />
+              {guardNotice && (
+                <div
+                  className="rounded-xl border px-3.5 py-2 text-xs"
+                  style={{
+                    background: "var(--accent-soft)",
+                    borderColor: "var(--accent)",
+                    color: "var(--ink)",
+                  }}
+                >
+                  {guardNotice}
+                </div>
+              )}
+
+              {messages.map((m, idx) => {
+                const isLastAssistant = m.role === "assistant" && idx === messages.length - 1;
+                if (m.role === "user") {
+                  return (
+                    <div key={m.id} className="group flex flex-col items-end">
+                      {editingId === m.id ? (
+                        <div
+                          className="w-full max-w-xl space-y-2 rounded-2xl border p-3"
+                          style={{ background: "var(--surface)", borderColor: "var(--border-strong)" }}
+                        >
+                          <textarea
+                            rows={3}
+                            value={editDraft}
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            className="w-full resize-none bg-transparent text-sm outline-none"
+                          />
+                          <div className="flex justify-end gap-2 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setEditingId(null)}
+                              className="rounded-lg border px-3 py-1.5"
+                              style={{ borderColor: "var(--border)" }}
+                            >
+                              {t.cancel}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = editDraft.trim();
+                                setEditingId(null);
+                                if (next) {
+                                  void runStream(`/conversations/${convId}/messages/${m.id}/edit`, {
+                                    content: next,
+                                    model_id: selectedModel || undefined,
+                                  });
+                                }
+                              }}
+                              className="rounded-lg px-3 py-1.5 font-medium"
+                              style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+                            >
+                              {t.save}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div
+                            className="max-w-[85%] rounded-2xl px-4 py-2.5 text-[15px] leading-7 whitespace-pre-wrap break-words"
+                            style={{ background: "var(--user-bubble)" }}
+                          >
+                            {m.content}
+                          </div>
+                          {!streaming && !m.id.startsWith("tmp-") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingId(m.id);
+                                setEditDraft(m.content);
+                              }}
+                              className="mt-1 inline-flex items-center gap-1 px-1 text-[11px] opacity-0 transition group-hover:opacity-100"
+                              style={{ color: "var(--ink-muted)" }}
+                            >
+                              <IconEdit className="h-3 w-3" /> {t.edit}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={m.id} className="flex gap-3.5">
+                    <HarnessMark className="mt-1 h-7 w-7 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <MarkdownView content={m.content} copyLabel={t.copy} copiedLabel={t.copied} />
+                      <div
+                        className="mt-2.5 flex flex-wrap items-center gap-3 text-xs"
+                        style={{ color: "var(--ink-muted)" }}
+                      >
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(m.content);
+                            setCopiedId(m.id);
+                            setTimeout(() => setCopiedId(null), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"
+                        >
+                          {copiedId === m.id ? (
+                            <IconCheck className="h-3.5 w-3.5" />
+                          ) : (
+                            <IconCopy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedId === m.id ? t.copied : t.copy}
+                        </button>
+                        {isLastAssistant && !streaming && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void runStream(`/conversations/${convId}/regenerate`, {
+                                model_id: selectedModel || undefined,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"
+                          >
+                            <IconRefresh className="h-3.5 w-3.5" />
+                            {t.regenerate}
+                          </button>
+                        )}
+                        {m.model_id && (
+                          <span className="font-mono text-[11px] opacity-70">{m.model_id}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {streaming && (
+                <div className="flex gap-3.5">
+                  <HarnessMark className="mt-1 h-7 w-7 shrink-0 animate-pulse" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {reasoningText && (
+                      <details
+                        className="rounded-xl border px-3 py-2 text-xs"
+                        style={{ background: "var(--surface-muted)", borderColor: "var(--border)" }}
+                      >
+                        <summary className="cursor-pointer font-medium" style={{ color: "var(--ink-muted)" }}>
+                          {t.thinkingLabel}
+                        </summary>
+                        <p className="mt-2 whitespace-pre-wrap leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+                          {reasoningText}
+                        </p>
+                      </details>
+                    )}
+                    {streamingText ? (
+                      <MarkdownView
+                        content={streamingText}
+                        copyLabel={t.copy}
+                        copiedLabel={t.copied}
+                      />
+                    ) : (
+                      <p className="pt-1 text-sm" style={{ color: "var(--ink-muted)" }}>
+                        {queuePos > 0 ? `${t.queuePrefix}${queuePos} — ${t.streaming}` : t.streaming}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {error && (
+                <div
+                  className="rounded-xl border px-4 py-3 text-sm"
+                  style={{
+                    background: "var(--danger-soft)",
+                    borderColor: "var(--danger)",
+                    color: "var(--danger)",
+                  }}
+                >
+                  {error}
+                </div>
+              )}
+              <div ref={endRef} />
+            </div>
+          </div>
+
+          <div className="shrink-0 px-4 pb-4 pt-2">
+            <div className="mx-auto max-w-3xl">{composerNode}</div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

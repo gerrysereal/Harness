@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #ffffff;
+  --sidebar: #f7f8fa;
+  --surface: #ffffff;
+  --surface-muted: #f2f4f8;
+  --user-bubble: #eef2ff;
+  --border: #e5e8f0;
+  --border-strong: #cfd6e6;
+  --ink: #111827;
+  --ink-muted: #64748b;
+  --accent: #4d6bfe;
+  --accent-hover: #3b59ec;
+  --accent-soft: rgba(77, 107, 254, 0.11);
+  --accent-ink: #ffffff;
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --ok: #16a34a;
+  --code-bg: #11141b;
+  --code-ink: #e6edf3;
+  --shadow-composer: 0 6px 28px rgba(15, 23, 42, 0.07);
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17191e;
+    --sidebar: #111318;
+    --surface: #1e2128;
+    --surface-muted: #262a34;
+    --user-bubble: #252c3f;
+    --border: #2a2f3b;
+    --border-strong: #394050;
+    --ink: #edf0f7;
+    --ink-muted: #8b95a7;
+    --accent: #4d6bfe;
+    --accent-hover: #627eff;
+    --accent-soft: rgba(77, 107, 254, 0.18);
+    --accent-ink: #ffffff;
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --ok: #4ade80;
+    --code-bg: #0f1117;
+    --code-ink: #e6edf3;
+    --shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #17191e;
+  --sidebar: #111318;
+  --surface: #1e2128;
+  --surface-muted: #262a34;
+  --user-bubble: #252c3f;
+  --border: #2a2f3b;
+  --border-strong: #394050;
+  --ink: #edf0f7;
+  --ink-muted: #8b95a7;
+  --accent: #4d6bfe;
+  --accent-hover: #627eff;
+  --accent-soft: rgba(77, 107, 254, 0.18);
+  --accent-ink: #ffffff;
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --ok: #4ade80;
+  --code-bg: #0f1117;
+  --code-ink: #e6edf3;
+  --shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-inter), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}

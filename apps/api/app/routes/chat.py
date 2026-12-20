@@ -1,0 +1,132 @@
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.capacity.limits import enforce_user_capacity
+from app.chat.budget import count_tokens
+from app.chat.provider import ChatProvider
+from app.chat.service import (
+    generate_sse_reply,
+    get_chat_provider,
+    load_active_messages,
+    resolve_model,
+)
+from app.chat.sse import SSE_HEADERS, stream_with_keepalive
+from app.config import get_settings
+from app.db import get_db
+from app.models import Conversation, Message
+from app.models.user import utcnow
+from app.schemas.chat import ChatRequest, EditMessageRequest, RegenerateRequest
+from app.security.deps import AuthContext, require_csrf
+
+router = APIRouter(prefix="/conversations/{conv_id}", tags=["chat"])
+
+
+async def _get_owned_conv(
+    db: AsyncSession, conv_id: uuid.UUID, user_id: uuid.UUID
+) -> Conversation:
+    conv = await db.scalar(
+        select(Conversation).where(Conversation.id == conv_id, Conversation.user_id == user_id)
+    )
+    if conv is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+    return conv
+
+
+@router.post("/chat")
+async def stream_chat(
+    conv_id: uuid.UUID,
+    payload: ChatRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_csrf),
+    db: AsyncSession = Depends(get_db),
+    provider: ChatProvider = Depends(get_chat_provider),
+) -> StreamingResponse:
+    await enforce_user_capacity(db, auth.user)
+    conv = await _get_owned_conv(db, conv_id, auth.user.id)
+    model = await resolve_model(db, payload.model_id, conv.model_id)
+    conv.model_id = model.id
+    if conv.title in ("Percakapan baru", "New conversation"):
+        conv.title = payload.content.strip().splitlines()[0][:80] or conv.title
+
+    user_msg = Message(
+        conversation_id=conv.id,
+        user_id=auth.user.id,
+        role="user",
+        content=payload.content,
+        token_count=count_tokens(payload.content, model.id),
+    )
+    conv.updated_at = utcnow()
+    db.add(user_msg)
+    await db.commit()
+
+    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
+    return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/regenerate")
+async def regenerate_reply(
+    conv_id: uuid.UUID,
+    payload: RegenerateRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_csrf),
+    db: AsyncSession = Depends(get_db),
+    provider: ChatProvider = Depends(get_chat_provider),
+) -> StreamingResponse:
+    await enforce_user_capacity(db, auth.user)
+    conv = await _get_owned_conv(db, conv_id, auth.user.id)
+    model = await resolve_model(db, payload.model_id, conv.model_id)
+    active = await load_active_messages(db, conv.id, auth.user.id)
+    if not active:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No messages to retry")
+    if active[-1].role == "assistant":
+        active[-1].is_active = False
+        await db.commit()
+
+    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
+    return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/messages/{msg_id}/edit")
+async def edit_and_rerun(
+    conv_id: uuid.UUID,
+    msg_id: uuid.UUID,
+    payload: EditMessageRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_csrf),
+    db: AsyncSession = Depends(get_db),
+    provider: ChatProvider = Depends(get_chat_provider),
+) -> StreamingResponse:
+    await enforce_user_capacity(db, auth.user)
+    conv = await _get_owned_conv(db, conv_id, auth.user.id)
+    model = await resolve_model(db, payload.model_id, conv.model_id)
+    active = await load_active_messages(db, conv.id, auth.user.id)
+    target_idx = next(
+        (i for i, m in enumerate(active) if m.id == msg_id and m.role == "user"),
+        None,
+    )
+    if target_idx is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User message not found")
+
+    for msg in active[target_idx:]:
+        msg.is_active = False
+    edited = Message(
+        conversation_id=conv.id,
+        user_id=auth.user.id,
+        role="user",
+        content=payload.content,
+        token_count=count_tokens(payload.content, model.id),
+    )
+    conv.model_id = model.id
+    conv.updated_at = utcnow()
+    db.add(edited)
+    await db.commit()
+
+    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
+    return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)

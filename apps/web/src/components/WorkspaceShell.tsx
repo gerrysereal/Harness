@@ -1,0 +1,367 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
+
+import { ChatPanel } from "@/components/ChatPanel";
+import {
+  HarnessMark,
+  IconMoon,
+  IconPlus,
+  IconSearch,
+  IconSun,
+  IconTrash,
+} from "@/components/Icons";
+import { ApiError, AuthResponse, ConversationItem, UserPublic, apiFetch } from "@/lib/api";
+import { ModelPublic } from "@/lib/chat";
+import { Locale, getMessages } from "@/lib/i18n";
+import { ThemeMode, applyTheme, readInitialTheme } from "@/lib/theme";
+
+export function WorkspaceShell() {
+  const [user, setUser] = useState<UserPublic | null>(null);
+  const [csrf, setCsrf] = useState("");
+  const [convs, setConvs] = useState<ConversationItem[]>([]);
+  const [models, setModels] = useState<ModelPublic[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState("");
+  const [query, setQuery] = useState("");
+  const [locale, setLocale] = useState<Locale>("id");
+  const [theme, setTheme] = useState<ThemeMode>("dark");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const t = getMessages(locale);
+
+  useEffect(() => {
+    const initial = readInitialTheme();
+    setTheme(initial);
+    applyTheme(initial);
+  }, []);
+
+  const loadConvs = useCallback(async (q: string) => {
+    const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+    const list = await apiFetch<ConversationItem[]>(`/conversations${qs}`);
+    setConvs(list);
+    return list;
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const me = await apiFetch<AuthResponse>("/auth/me");
+        if (!mounted) return;
+        setUser(me.user);
+        setCsrf(me.csrf_token);
+        setLocale(me.user.locale);
+        const [list, modelList] = await Promise.all([
+          apiFetch<ConversationItem[]>("/conversations"),
+          apiFetch<ModelPublic[]>("/models"),
+        ]);
+        if (!mounted) return;
+        setConvs(list);
+        setModels(modelList);
+        if (modelList[0]) setSelectedModel(modelList[0].id);
+        if (list[0]) {
+          setActiveId(list[0].id);
+        } else {
+          const fresh = await apiFetch<ConversationItem>("/conversations", {
+            method: "POST",
+            csrfToken: me.csrf_token,
+            body: JSON.stringify({
+              title: getMessages(me.user.locale).newChat,
+              model_id: modelList[0]?.id ?? null,
+            }),
+          });
+          if (mounted) {
+            setConvs([fresh]);
+            setActiveId(fresh.id);
+          }
+        }
+      } catch (err) {
+        if (mounted && !(err instanceof ApiError && err.status === 401)) {
+          setError(err instanceof Error ? err.message : "Gagal memuat data");
+        }
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  async function onNewChat() {
+    const created = await apiFetch<ConversationItem>("/conversations", {
+      method: "POST",
+      csrfToken: csrf,
+      body: JSON.stringify({ title: t.newChat, model_id: selectedModel || null }),
+    });
+    setConvs((prev) => [created, ...prev]);
+    setActiveId(created.id);
+  }
+
+  async function onDeleteConv(id: string) {
+    await apiFetch<void>(`/conversations/${id}`, { method: "DELETE", csrfToken: csrf });
+    setConvs((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      if (activeId === id) setActiveId(next[0]?.id ?? null);
+      return next;
+    });
+  }
+
+  async function onLogout() {
+    await apiFetch<void>("/auth/logout", { method: "POST", csrfToken: csrf });
+    setUser(null);
+    setConvs([]);
+    setActiveId(null);
+  }
+
+  function onToggleTheme() {
+    const next: ThemeMode = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    applyTheme(next);
+  }
+
+  if (loading) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center p-6 text-sm">
+        <div className="flex items-center gap-2.5" style={{ color: "var(--ink-muted)" }}>
+          <HarnessMark className="h-6 w-6 animate-pulse" />
+          <span>{t.loading}</span>
+        </div>
+      </main>
+    );
+  }
+
+  if (!user) {
+    return (
+      <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-5 py-12">
+        <section
+          className="rounded-[var(--radius-lg)] border p-8 text-center"
+          style={{
+            background: "var(--surface)",
+            borderColor: "var(--border)",
+            boxShadow: "var(--shadow-composer)",
+          }}
+        >
+          <div className="mx-auto flex justify-center">
+            <HarnessMark className="h-12 w-12" />
+          </div>
+          <h1 className="mt-4 text-2xl font-semibold tracking-tight">{t.appName}</h1>
+          <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+            {t.tagline}
+          </p>
+          {error && (
+            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
+              {error}
+            </p>
+          )}
+          <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
+            <Link
+              href="/login"
+              className="flex-1 rounded-xl px-4 py-2.5 text-sm font-medium transition hover:opacity-90"
+              style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+            >
+              {t.loginSubmit}
+            </Link>
+            <Link
+              href="/signup"
+              className="flex-1 rounded-xl border px-4 py-2.5 text-sm font-medium transition hover:bg-[var(--surface-muted)]"
+              style={{ borderColor: "var(--border-strong)" }}
+            >
+              {t.signupSubmit}
+            </Link>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  const activeConv = convs.find((c) => c.id === activeId);
+
+  return (
+    <div className="flex h-dvh overflow-hidden">
+      {sidebarOpen && (
+        <aside
+          className="flex w-64 shrink-0 flex-col border-r p-3"
+          style={{ background: "var(--sidebar)", borderColor: "var(--border)" }}
+        >
+          <div className="flex items-center justify-between px-1 py-1">
+            <div className="flex items-center gap-2">
+              <HarnessMark className="h-6 w-6" />
+              <span className="text-base font-semibold tracking-tight">{t.appName}</span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label="Toggle theme"
+                className="rounded-lg p-1.5 transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {theme === "dark" ? (
+                  <IconSun className="h-4 w-4" />
+                ) : (
+                  <IconMoon className="h-4 w-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocale(locale === "id" ? "en" : "id")}
+                className="rounded-lg px-2 py-1 text-[11px] font-medium transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {locale === "id" ? "EN" : "ID"}
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs font-semibold transition hover:opacity-90"
+            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            <IconPlus className="h-4 w-4" />
+            {t.newChat}
+          </button>
+
+          <div
+            className="mt-3 flex items-center gap-2 rounded-xl border px-2.5 py-1.5"
+            style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+          >
+            <IconSearch className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-muted)" }} />
+            <input
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                void loadConvs(e.target.value);
+              }}
+              placeholder={t.searchChats}
+              className="w-full bg-transparent text-xs outline-none placeholder:text-[var(--ink-muted)]"
+            />
+          </div>
+
+          <nav className="mt-3 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+            {convs.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
+                {t.emptyChats}
+              </p>
+            ) : (
+              convs.map((c) => {
+                const isActive = c.id === activeId;
+                return (
+                  <div
+                    key={c.id}
+                    className="group flex items-center gap-1 rounded-xl px-2.5 py-2 text-xs transition"
+                    style={{
+                      background: isActive ? "var(--surface-muted)" : "transparent",
+                      fontWeight: isActive ? 600 : 400,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveId(c.id)}
+                      className="min-w-0 flex-1 truncate text-left"
+                    >
+                      {c.title}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteConv(c.id)}
+                      aria-label={t.deleteLabel}
+                      className="rounded p-0.5 opacity-0 transition hover:text-[var(--danger)] group-hover:opacity-100"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      <IconTrash className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </nav>
+
+          <div
+            className="mt-3 space-y-2 border-t pt-3 text-xs"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <div className="flex flex-wrap gap-1.5">
+              <Link
+                href="/usage"
+                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {t.usageLink}
+              </Link>
+              <Link
+                href="/keys"
+                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {t.keysLink}
+              </Link>
+              {user.role === "admin" && (
+                <Link
+                  href="/admin"
+                  className="rounded-lg px-2 py-1 font-medium transition hover:bg-[var(--surface-muted)]"
+                  style={{ color: "var(--accent)" }}
+                >
+                  {t.adminLink}
+                </Link>
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold uppercase"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {user.display_name.slice(0, 1)}
+                </span>
+                <span className="truncate font-medium">{user.display_name}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="text-[11px] transition hover:text-[var(--danger)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {t.logout}
+              </button>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      <main className="flex-1 overflow-hidden">
+        {activeId ? (
+          <ChatPanel
+            convId={activeId}
+            convTitle={activeConv?.title ?? t.newChat}
+            csrf={csrf}
+            models={models}
+            selectedModel={selectedModel}
+            onSelectModel={setSelectedModel}
+            onActivity={() => void loadConvs(query)}
+            onToggleSidebar={() => setSidebarOpen((v) => !v)}
+            t={t}
+          />
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-sm">
+            <HarnessMark className="h-10 w-10" />
+            <p style={{ color: "var(--ink-muted)" }}>{t.selectChatPrompt}</p>
+            <button
+              type="button"
+              onClick={onNewChat}
+              className="rounded-xl px-4 py-2 text-xs font-semibold"
+              style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+            >
+              + {t.newChat}
+            </button>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

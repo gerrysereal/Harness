@@ -1,0 +1,153 @@
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import httpx
+
+from app.chat.budget import ChatTurn
+from app.models.model_config import ModelConfig
+from app.security.crypto import decrypt_secret
+
+
+@dataclass(frozen=True)
+class DeltaEvent:
+    content: str
+
+
+@dataclass(frozen=True)
+class ReasoningDeltaEvent:
+    content: str
+
+
+@dataclass(frozen=True)
+class ToolCallDeltaEvent:
+    index: int
+    call_id: str | None
+    name: str | None
+    arguments_delta: str
+
+
+@dataclass(frozen=True)
+class DoneEvent:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class ErrorEvent:
+    message: str
+
+
+StreamEvent = DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
+
+
+class ChatProvider(Protocol):
+    def stream_chat(
+        self,
+        model: ModelConfig,
+        messages: list[ChatTurn],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]: ...
+
+
+def _extract_error_detail(body: bytes) -> str:
+    raw = body[:1024].decode("utf-8", errors="replace").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                return str(err["message"])[:220]
+            if isinstance(parsed.get("detail"), str):
+                return str(parsed["detail"])[:220]
+    except json.JSONDecodeError:
+        pass
+    return raw[:220]
+
+
+class OpenAICompatibleProvider:
+    async def stream_chat(
+        self,
+        model: ModelConfig,
+        messages: list[ChatTurn],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        url = f"{model.base_url.rstrip('/')}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        api_key = decrypt_secret(model.api_key_encrypted)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload: dict[str, Any] = {
+            "model": model.id,
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "max_tokens": model.max_output,
+            "temperature": model.temperature,
+            "top_p": 0.9,
+            "stream": True,
+        }
+        if tools and model.supports_tools:
+            payload["tools"] = tools
+
+        timeout = httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        detail = _extract_error_detail(await resp.aread())
+                        suffix = f": {detail}" if detail else ""
+                        yield ErrorEvent(
+                            message=f"Model upstream error ({resp.status_code}){suffix}"
+                        )
+                        return
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw:
+                            continue
+                        if raw == "[DONE]":
+                            yield DoneEvent()
+                            return
+                        for ev in _parse_chunk(raw):
+                            yield ev
+        except httpx.HTTPError as exc:
+            yield ErrorEvent(message=f"Cannot reach model endpoint: {exc.__class__.__name__}")
+
+
+def _parse_chunk(raw: str) -> list[StreamEvent]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    events: list[StreamEvent] = []
+    choices = data.get("choices") or []
+    if choices:
+        delta = choices[0].get("delta") or {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            events.append(ReasoningDeltaEvent(content=reasoning))
+        if isinstance(delta.get("content"), str) and delta["content"]:
+            events.append(DeltaEvent(content=delta["content"]))
+        for tc in delta.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            events.append(
+                ToolCallDeltaEvent(
+                    index=int(tc.get("index", 0)),
+                    call_id=tc.get("id"),
+                    name=fn.get("name"),
+                    arguments_delta=str(fn.get("arguments", "")),
+                )
+            )
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        events.append(
+            DoneEvent(
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+            )
+        )
+    return events
