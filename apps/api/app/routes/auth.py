@@ -61,6 +61,12 @@ async def login(
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account disabled")
 
+    bootstrap_email = get_settings().admin_bootstrap_email.strip().lower()
+    if bootstrap_email and user.email.lower() == bootstrap_email and user.role != "admin":
+        user.role = "admin"
+        await db.commit()
+        await db.refresh(user)
+
     raw_token, session = await create_user_session(db, user)
     set_session_cookies(response, raw_token, session.csrf_token)
     return AuthResponse(user=UserPublic.model_validate(user), csrf_token=session.csrf_token)
@@ -78,7 +84,19 @@ async def logout(
 
 
 @router.get("/me", response_model=AuthResponse)
-async def me(auth: AuthContext = Depends(get_current_auth)) -> AuthResponse:
+async def me(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+) -> AuthResponse:
+    bootstrap_email = get_settings().admin_bootstrap_email.strip().lower()
+    if (
+        bootstrap_email
+        and auth.user.email.lower() == bootstrap_email
+        and auth.user.role != "admin"
+    ):
+        auth.user.role = "admin"
+        await db.commit()
+        await db.refresh(auth.user)
     return AuthResponse(
         user=UserPublic.model_validate(auth.user),
         csrf_token=auth.session.csrf_token,
