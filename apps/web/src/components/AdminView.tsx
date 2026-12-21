@@ -3,11 +3,14 @@
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 
+import { AdminMcpTab } from "@/components/AdminMcpTab";
 import { AdminProvidersTab } from "@/components/AdminProvidersTab";
 import { HarnessMark, IconTrash } from "@/components/Icons";
 import {
   AdminGuardSettings,
+  AdminMcpServer,
   AdminModel,
+  AdminOptimizerSettings,
   AdminProvider,
   AdminToolFlags,
   AdminUsage,
@@ -18,10 +21,17 @@ import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 
 export function AdminView() {
-  const [tab, setTab] = useState<"providers" | "models" | "users" | "tools" | "usage">("providers");
+  const [tab, setTab] = useState<"providers" | "models" | "mcp" | "users" | "tools" | "usage">("providers");
   const [csrf, setCsrf] = useState("");
   const [locale, setLocale] = useState<Locale>("id");
   const [providers, setProviders] = useState<AdminProvider[]>([]);
+  const [mcpServers, setMcpServers] = useState<AdminMcpServer[]>([]);
+  const [optimizer, setOptimizer] = useState<AdminOptimizerSettings>({
+    compress_context: true,
+    response_cache: true,
+    cache_ttl_sec: 600,
+    stats: { entries: 0, hits: 0, misses: 0, tokens_saved_cache: 0, tokens_saved_compression: 0 },
+  });
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [models, setModels] = useState<AdminModel[]>([]);
   const [tools, setTools] = useState<AdminToolFlags>({
@@ -52,13 +62,15 @@ export function AdminView() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [p, u, m, g, tf, gs] = await Promise.all([
+    const [p, u, m, g, tf, gs, mc, opt] = await Promise.all([
       apiFetch<AdminProvider[]>("/admin/providers"),
       apiFetch<AdminUser[]>("/admin/users"),
       apiFetch<AdminModel[]>("/admin/models"),
       apiFetch<AdminUsage>("/admin/usage"),
       apiFetch<AdminToolFlags>("/admin/tools"),
       apiFetch<AdminGuardSettings>("/admin/guard"),
+      apiFetch<AdminMcpServer[]>("/admin/mcp-servers"),
+      apiFetch<AdminOptimizerSettings>("/admin/optimizer"),
     ]);
     setProviders(p);
     setUsers(u);
@@ -66,6 +78,8 @@ export function AdminView() {
     setUsage(g);
     setTools(tf);
     setGuard(gs);
+    setMcpServers(mc);
+    setOptimizer(opt);
   }, []);
 
   useEffect(() => {
@@ -216,7 +230,7 @@ export function AdminView() {
       )}
 
       <div className="flex flex-wrap gap-2 text-xs">
-        {(["providers", "models", "users", "tools", "usage"] as const).map((key) => (
+        {(["providers", "models", "mcp", "users", "tools", "usage"] as const).map((key) => (
           <button
             key={key}
             type="button"
@@ -232,11 +246,13 @@ export function AdminView() {
               ? t.providersTab
               : key === "models"
                 ? t.modelsTab
-                : key === "users"
-                  ? t.usersTab
-                  : key === "tools"
-                    ? t.toolsTab
-                    : t.usageTab}
+                : key === "mcp"
+                  ? "MCP & Cache"
+                  : key === "users"
+                    ? t.usersTab
+                    : key === "tools"
+                      ? t.toolsTab
+                      : t.usageTab}
           </button>
         ))}
       </div>
@@ -248,6 +264,16 @@ export function AdminView() {
           onChanged={loadAll}
           onError={setError}
           t={t}
+        />
+      )}
+
+      {tab === "mcp" && (
+        <AdminMcpTab
+          csrf={csrf}
+          servers={mcpServers}
+          optimizer={optimizer}
+          onChanged={loadAll}
+          onError={setError}
         />
       )}
 

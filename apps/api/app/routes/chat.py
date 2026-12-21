@@ -63,7 +63,9 @@ async def stream_chat(
     db.add(user_msg)
     await db.commit()
 
-    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    raw_stream = generate_sse_reply(
+        db, conv, auth.user.id, model, provider, user_role=auth.user.role
+    )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
 
@@ -87,7 +89,9 @@ async def regenerate_reply(
         active[-1].is_active = False
         await db.commit()
 
-    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    raw_stream = generate_sse_reply(
+        db, conv, auth.user.id, model, provider, user_role=auth.user.role, bypass_cache=True
+    )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
 
@@ -127,6 +131,8 @@ async def edit_and_rerun(
     db.add(edited)
     await db.commit()
 
-    raw_stream = generate_sse_reply(db, conv, auth.user.id, model, provider)
+    raw_stream = generate_sse_reply(
+        db, conv, auth.user.id, model, provider, user_role=auth.user.role
+    )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)

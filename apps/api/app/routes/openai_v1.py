@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.capacity.limits import enforce_user_capacity, record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
+from app.chat.optimizer import optimize_turns, response_cache
 from app.chat.provider import ChatProvider, DeltaEvent, DoneEvent, ErrorEvent
 from app.chat.service import get_chat_provider, resolve_model
 from app.chat.sse import SSE_HEADERS, stream_with_keepalive
@@ -21,7 +22,7 @@ from app.models import ModelConfig, User
 from app.schemas.openai_v1 import OpenAIChatRequest
 from app.security.api_keys import get_api_key_user
 from app.security.guard import inspect_text
-from app.tools.settings import get_guard_settings
+from app.tools.settings import get_guard_settings, get_optimizer_settings
 
 router = APIRouter(prefix="/v1", tags=["openai-v1"])
 
@@ -52,20 +53,26 @@ async def v1_list_models(
     }
 
 
-def _build_turns(payload: OpenAIChatRequest, model: ModelConfig) -> tuple[list[ChatTurn], int]:
+def _build_turns(
+    payload: OpenAIChatRequest, model: ModelConfig, *, compress: bool = True
+) -> tuple[list[ChatTurn], int, int]:
     settings = get_settings()
-    sys_parts = [m.content for m in payload.messages if m.role == "system"]
+    sys_parts = [m.content for m in payload.messages if m.role == "system" and m.content]
     history = [
         ChatTurn(role=m.role, content=m.content) for m in payload.messages if m.role != "system"
     ]
     if not history:
-        history = [ChatTurn(role="user", content=sys_parts[-1])]
+        history = [ChatTurn(role="user", content=sys_parts[-1] if sys_parts else "")]
+    tokens_saved = 0
+    if compress:
+        history, tokens_saved = optimize_turns(history, model.id)
     system_prompt = "\n\n".join(sys_parts) if sys_parts else None
+    max_out = min(payload.max_tokens or model.max_output, model.max_output)
     budget = (
         fit_context_budget(
             history=history,
             context_limit=model.context_limit,
-            max_output=min(payload.max_tokens or model.max_output, model.max_output),
+            max_output=max_out,
             margin=settings.context_margin_tokens,
             system_prompt=system_prompt,
             model_id=model.id,
@@ -74,12 +81,12 @@ def _build_turns(payload: OpenAIChatRequest, model: ModelConfig) -> tuple[list[C
         else fit_context_budget(
             history=history,
             context_limit=model.context_limit,
-            max_output=min(payload.max_tokens or model.max_output, model.max_output),
+            max_output=max_out,
             margin=settings.context_margin_tokens,
             model_id=model.id,
         )
     )
-    return budget.messages, budget.prompt_tokens
+    return budget.messages, budget.prompt_tokens, tokens_saved
 
 
 @router.post("/chat/completions", response_model=None)
@@ -93,7 +100,10 @@ async def v1_chat_completions(
     await enforce_user_capacity(db, user)
     model = await resolve_model(db, payload.model, None)
     guard_cfg = await get_guard_settings(db)
-    raw_turns, prompt_est = _build_turns(payload, model)
+    opt_cfg = await get_optimizer_settings(db)
+    raw_turns, prompt_est, tokens_saved = _build_turns(
+        payload, model, compress=opt_cfg.compress_context
+    )
     turns: list[ChatTurn] = []
     for t in raw_turns:
         if t.role == "user":
@@ -114,6 +124,85 @@ async def v1_chat_completions(
             turns.append(t)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts = int(time.time())
+    effective_temp = payload.temperature if payload.temperature is not None else model.temperature
+    cache_eligible = (
+        opt_cfg.response_cache and not payload.tools and effective_temp <= 0.4
+    )
+    cache_key = response_cache.build_key(model.id, turns) if cache_eligible else ""
+    cached = response_cache.get(cache_key) if cache_eligible else None
+    if cached is not None:
+        total_saved = cached.tokens_in + cached.tokens_out + tokens_saved
+        await record_usage(
+            db,
+            user_id=user.id,
+            model_id=model.id,
+            tokens_in=0,
+            tokens_out=0,
+            latency_ms=1,
+            status_label="cache_hit",
+            source="api",
+        )
+        cache_headers = {
+            "X-Harness-Cache": "HIT",
+            "X-Harness-Tokens-Saved": str(total_saved),
+        }
+        if payload.stream:
+            async def _cached_sse() -> AsyncIterator[str]:
+                chunk_obj = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model.id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": cached.content},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
+                final_obj = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model.id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(final_obj)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _cached_sse(),
+                media_type="text/event-stream",
+                headers={**SSE_HEADERS, **cache_headers},
+            )
+        return JSONResponse(
+            {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created_ts,
+                "model": model.id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": cached.content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            },
+            headers=cache_headers,
+        )
+
+    miss_headers = {
+        "X-Harness-Cache": "MISS",
+        "X-Harness-Tokens-Saved": str(tokens_saved),
+    }
 
     if payload.stream:
         async def _sse_source() -> AsyncIterator[str]:
@@ -126,7 +215,9 @@ async def v1_chat_completions(
             try:
                 async for _pos in ticket.wait_positions():
                     pass
-                async for ev in provider.stream_chat(model=model, messages=turns):
+                async for ev in provider.stream_chat(
+                    model=model, messages=turns, tools=payload.tools
+                ):
                     if isinstance(ev, DeltaEvent):
                         chunks.append(ev.content)
                         chunk_obj = {
@@ -171,6 +262,14 @@ async def v1_chat_completions(
                         if tokens_out_reported is not None
                         else count_tokens(full_text, model.id)
                     )
+                    if status_label == "ok" and full_text and cache_eligible:
+                        response_cache.put(
+                            cache_key,
+                            full_text,
+                            tokens_in,
+                            t_out,
+                            ttl_sec=opt_cfg.cache_ttl_sec,
+                        )
                     await record_usage(
                         db,
                         user_id=user.id,
@@ -183,7 +282,11 @@ async def v1_chat_completions(
                     )
 
         wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
-        return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
+        return StreamingResponse(
+            wrapped,
+            media_type="text/event-stream",
+            headers={**SSE_HEADERS, **miss_headers},
+        )
 
     # Non-streaming completion using the same FIFO queue & usage accounting
     started = time.monotonic()
@@ -194,7 +297,7 @@ async def v1_chat_completions(
     try:
         async for _pos in ticket.wait_positions():
             pass
-        async for ev in provider.stream_chat(model=model, messages=turns):
+        async for ev in provider.stream_chat(model=model, messages=turns, tools=payload.tools):
             if isinstance(ev, DeltaEvent):
                 chunks.append(ev.content)
             elif isinstance(ev, ErrorEvent):
@@ -235,6 +338,10 @@ async def v1_chat_completions(
     final_out = (
         tokens_out_reported if tokens_out_reported is not None else count_tokens(content, model.id)
     )
+    if content and cache_eligible:
+        response_cache.put(
+            cache_key, content, tokens_in, final_out, ttl_sec=opt_cfg.cache_ttl_sec
+        )
     return JSONResponse(
         {
             "id": completion_id,
@@ -253,5 +360,6 @@ async def v1_chat_completions(
                 "completion_tokens": final_out,
                 "total_tokens": tokens_in + final_out,
             },
-        }
+        },
+        headers=miss_headers,
     )

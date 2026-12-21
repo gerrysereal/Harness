@@ -16,7 +16,19 @@ KEY_GUARD_INJECTION = "guard_injection_mode"
 KEY_GUARD_OUTPUT = "guard_output_filter"
 ALL_GUARD_KEYS = (KEY_GUARD_REDACT, KEY_GUARD_INJECTION, KEY_GUARD_OUTPUT)
 
+KEY_OPT_COMPRESS = "opt_compress_context"
+KEY_OPT_CACHE = "opt_response_cache"
+KEY_OPT_CACHE_TTL = "opt_cache_ttl_sec"
+ALL_OPT_KEYS = (KEY_OPT_COMPRESS, KEY_OPT_CACHE, KEY_OPT_CACHE_TTL)
+
 InjectionMode = Literal["off", "warn", "block"]
+
+
+@dataclass(frozen=True)
+class OptimizerSettings:
+    compress_context: bool = True
+    response_cache: bool = True
+    cache_ttl_sec: int = 600
 
 
 @dataclass(frozen=True)
@@ -112,3 +124,49 @@ async def update_guard_settings(
             existing.value = val
     await db.commit()
     return await get_guard_settings(db)
+
+
+async def get_optimizer_settings(db: AsyncSession) -> OptimizerSettings:
+    rows = (
+        await db.scalars(select(AppSetting).where(AppSetting.key.in_(ALL_OPT_KEYS)))
+    ).all()
+    mapping = {r.key: r.value.strip().lower() for r in rows}
+    try:
+        ttl = max(30, min(86_400, int(mapping.get(KEY_OPT_CACHE_TTL, "600"))))
+    except ValueError:
+        ttl = 600
+    return OptimizerSettings(
+        compress_context=mapping.get(KEY_OPT_COMPRESS, "true") == "true",
+        response_cache=mapping.get(KEY_OPT_CACHE, "true") == "true",
+        cache_ttl_sec=ttl,
+    )
+
+
+async def update_optimizer_settings(
+    db: AsyncSession,
+    *,
+    compress_context: bool | None = None,
+    response_cache: bool | None = None,
+    cache_ttl_sec: int | None = None,
+) -> OptimizerSettings:
+    updates: dict[str, str | None] = {
+        KEY_OPT_COMPRESS: (
+            None if compress_context is None else ("true" if compress_context else "false")
+        ),
+        KEY_OPT_CACHE: (
+            None if response_cache is None else ("true" if response_cache else "false")
+        ),
+        KEY_OPT_CACHE_TTL: (
+            None if cache_ttl_sec is None else str(max(30, min(86_400, cache_ttl_sec)))
+        ),
+    }
+    for key, val in updates.items():
+        if val is None:
+            continue
+        existing = await db.get(AppSetting, key)
+        if existing is None:
+            db.add(AppSetting(key=key, value=val))
+        else:
+            existing.value = val
+    await db.commit()
+    return await get_optimizer_settings(db)

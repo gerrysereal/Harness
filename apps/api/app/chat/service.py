@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.capacity.limits import record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
+from app.chat.optimizer import optimize_turns, response_cache
 from app.chat.prompt import build_system_prompt
 from app.chat.provider import (
     ChatProvider,
@@ -25,8 +26,9 @@ from app.files.context import build_attached_file_context
 from app.models import Conversation, Message, ModelConfig
 from app.models.user import utcnow
 from app.security.guard import GuardFinding, inspect_text
+from app.tools.mcp_client import McpToolBinding, load_allowed_mcp_tools
 from app.tools.runner import build_enabled_tool_schemas, execute_tool
-from app.tools.settings import get_guard_settings, get_tool_flags
+from app.tools.settings import get_guard_settings, get_optimizer_settings, get_tool_flags
 
 _default_provider = OpenAICompatibleProvider()
 
@@ -86,9 +88,13 @@ async def generate_sse_reply(
     user_id: uuid.UUID,
     model: ModelConfig,
     provider: ChatProvider,
+    *,
+    user_role: str = "user",
+    bypass_cache: bool = False,
 ) -> AsyncIterator[str]:
     settings = get_settings()
     guard_cfg = await get_guard_settings(db)
+    opt_cfg = await get_optimizer_settings(db)
     active_msgs = await load_active_messages(db, conv.id, user_id)
     guard_findings: list[GuardFinding] = []
     redacted_any = False
@@ -141,6 +147,10 @@ async def generate_sse_reply(
             *turns,
         ]
 
+    tokens_saved = 0
+    if opt_cfg.compress_context:
+        turns, tokens_saved = optimize_turns(turns, model.id)
+
     budget = fit_context_budget(
         history=turns,
         context_limit=model.context_limit,
@@ -155,13 +165,86 @@ async def generate_sse_reply(
     completion_tokens: int | None = None
     finished_ok = False
     had_error = False
+    used_tools = False
     convo_turns = list(budget.messages)
     tool_flags = await get_tool_flags(db)
+    mcp_schemas: list[dict[str, object]] = []
+    mcp_dispatch: dict[str, McpToolBinding] = {}
+    if model.supports_tools:
+        mcp_schemas, mcp_dispatch = await load_allowed_mcp_tools(db, user_role=user_role)
     tools = (
-        build_enabled_tool_schemas(tool_flags, has_files=bool(seen_files))
+        build_enabled_tool_schemas(
+            tool_flags, has_files=bool(seen_files), mcp_schemas=mcp_schemas
+        )
         if model.supports_tools
         else None
     )
+
+    cache_eligible = (
+        opt_cfg.response_cache
+        and not tools
+        and not seen_files
+        and model.temperature <= 0.4
+    )
+    cache_key = response_cache.build_key(model.id, convo_turns) if cache_eligible else ""
+    cached = response_cache.get(cache_key) if (cache_eligible and not bypass_cache) else None
+    if cached is not None:
+        yield format_sse(
+            "meta",
+            {
+                "model_id": model.id,
+                "prompt_tokens": budget.prompt_tokens,
+                "budget_tokens": budget.budget_tokens,
+                "dropped_turns": budget.dropped_turns,
+                "summarized": budget.summarized,
+                "cache_hit": True,
+                "tokens_saved": cached.tokens_in + cached.tokens_out + tokens_saved,
+            },
+        )
+        if guard_findings:
+            yield format_sse(
+                "guard",
+                {
+                    "action": "redact" if redacted_any else "warn",
+                    "findings": [f.to_dict() for f in guard_findings],
+                },
+            )
+        yield format_sse("delta", {"content": cached.content})
+        latency_ms = int((time.monotonic() - started) * 1000)
+        cached_msg = Message(
+            conversation_id=conv.id,
+            user_id=user_id,
+            role="assistant",
+            content=cached.content,
+            token_count=cached.tokens_out,
+            model_id=model.id,
+        )
+        conv.updated_at = utcnow()
+        db.add(cached_msg)
+        await db.commit()
+        await db.refresh(cached_msg)
+        await record_usage(
+            db,
+            user_id=user_id,
+            conversation_id=conv.id,
+            model_id=model.id,
+            tokens_in=0,
+            tokens_out=0,
+            latency_ms=latency_ms,
+            status_label="cache_hit",
+        )
+        yield format_sse(
+            "done",
+            {
+                "message_id": str(cached_msg.id),
+                "model_id": model.id,
+                "token_count": cached.tokens_out,
+                "latency_ms": latency_ms,
+                "cache_hit": True,
+            },
+        )
+        return
+
     ticket = model_queue.enqueue(model.id, model.concurrency_limit)
     try:
         async for pos in ticket.wait_positions():
@@ -174,6 +257,8 @@ async def generate_sse_reply(
                 "budget_tokens": budget.budget_tokens,
                 "dropped_turns": budget.dropped_turns,
                 "summarized": budget.summarized,
+                "cache_hit": False,
+                "tokens_saved": tokens_saved,
             },
         )
         if seen_files:
@@ -227,9 +312,17 @@ async def generate_sse_reply(
             if not pending_calls or round_deltas:
                 break
             for idx in sorted(pending_calls):
+                used_tools = True
                 call = pending_calls[idx]
                 out, tool_seen = await execute_tool(
-                    db, user_id, conv.id, call["name"], call["args"], tool_flags
+                    db,
+                    user_id,
+                    conv.id,
+                    call["name"],
+                    call["args"],
+                    tool_flags,
+                    mcp_dispatch=mcp_dispatch,
+                    actor_role=user_role,
                 )
                 yield format_sse(
                     "tool_result",
@@ -273,6 +366,14 @@ async def generate_sse_reply(
             db.add(assistant_msg)
             await db.commit()
             await db.refresh(assistant_msg)
+        if finished_ok and full_text and cache_eligible and not used_tools:
+            response_cache.put(
+                cache_key,
+                full_text,
+                prompt_tokens_final,
+                tokens_out,
+                ttl_sec=opt_cfg.cache_ttl_sec,
+            )
         if ticket.granted:
             await record_usage(
                 db,

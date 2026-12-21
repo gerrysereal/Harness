@@ -84,6 +84,33 @@ export interface AdminGuardSettings {
   output_filter: boolean;
 }
 
+export interface AdminMcpServer {
+  id: string;
+  name: string;
+  base_url: string;
+  has_api_key: boolean;
+  enabled: boolean;
+  allow_all_users: boolean;
+  allowed_tools: string;
+  tool_count: number;
+  tool_names: string[];
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface AdminOptimizerSettings {
+  compress_context: boolean;
+  response_cache: boolean;
+  cache_ttl_sec: number;
+  stats: {
+    entries: number;
+    hits: number;
+    misses: number;
+    tokens_saved_cache: number;
+    tokens_saved_compression: number;
+  };
+}
+
 export function maskKeyPrefix(prefix: string): string {
   return `${prefix}••••••••`;
 }
