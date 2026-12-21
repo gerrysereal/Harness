@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -45,10 +46,35 @@ class Settings(BaseSettings):
     def async_database_url(self) -> str:
         url = self.database_url.strip()
         if url.startswith("postgres://"):
-            return "postgresql+asyncpg://" + url[len("postgres://") :]
-        if url.startswith("postgresql://"):
-            return "postgresql+asyncpg://" + url[len("postgresql://") :]
-        return url
+            url = "postgresql+asyncpg://" + url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+        if not url.startswith("postgresql+asyncpg://"):
+            return url
+        parts = urlsplit(url)
+        if not parts.query:
+            return url
+        params: list[tuple[str, str]] = []
+        has_ssl = False
+        sslmode_val: str | None = None
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            low = k.lower()
+            if low == "sslmode":
+                sslmode_val = v.lower()
+            elif low == "channel_binding":
+                continue
+            else:
+                if low == "ssl":
+                    has_ssl = True
+                params.append((k, v))
+        if sslmode_val and not has_ssl:
+            if sslmode_val == "disable":
+                params.append(("ssl", "disable"))
+            elif sslmode_val in ("require", "verify-ca", "verify-full", "prefer"):
+                params.append(("ssl", "require"))
+        return urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
+        )
 
     @property
     def is_cookie_secure(self) -> bool:

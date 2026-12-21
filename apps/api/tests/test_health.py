@@ -22,3 +22,12 @@ async def test_readyz_returns_ready() -> None:
 
     assert res.status_code == 200
     assert res.json() == {"status": "ready"}
+
+
+def test_async_database_url_normalizes_postgres_and_sslmode() -> None:
+    from app.config import Settings
+
+    s = Settings(
+        database_url="postgres://u:p@db.host:5432/harness?sslmode=require&channel_binding=require"
+    )
+    assert s.async_database_url == "postgresql+asyncpg://u:p@db.host:5432/harness?ssl=require"

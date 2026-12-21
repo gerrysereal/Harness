@@ -64,11 +64,16 @@ async def _periodic_provider_sync(interval_sec: int) -> None:
 
 def _run_migrations_sync() -> None:
     api_root = Path(__file__).resolve().parent.parent
-    subprocess.run(
+    proc = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(api_root),
-        check=True,
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
+        raise RuntimeError(f"Alembic migration failed (exit {proc.returncode}): {err_tail}")
 
 
 @contextlib.asynccontextmanager
