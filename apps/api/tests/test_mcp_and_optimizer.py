@@ -12,6 +12,7 @@ from app.chat.optimizer import (
     compress_text_deterministic,
     compress_tool_output,
     response_cache,
+    select_relevant_mcp_schemas,
 )
 from app.chat.provider import DeltaEvent, DoneEvent, StreamEvent
 from app.chat.service import get_chat_provider
@@ -58,9 +59,34 @@ def test_deterministic_compression_preserves_code_indentation() -> None:
     assert "        return 1" in out1  # Python indentation preserved
 
     noisy = "\n".join(f"line {i}" for i in range(400))
+    before_saved = response_cache.stats()["tokens_saved_compression"]
     comp = compress_tool_output(noisy, max_chars=400)
     assert "[...output tool dipangkas...]" in comp
     assert len(comp) < 500
+    assert response_cache.stats()["tokens_saved_compression"] > before_saved
+
+    # Smart MCP schema pruning saves tokens on general coding prompts
+    sample_schemas: list[dict[str, object]] = [
+        {"type": "function", "function": {"name": "mcp__db__validate_sql_schema"}},
+        {"type": "function", "function": {"name": "mcp__sec__audit_web_target"}},
+    ]
+    pruned_chat, saved_tok = select_relevant_mcp_schemas(
+        sample_schemas, "Jelaskan async/await di Python"
+    )
+    assert pruned_chat == []
+    assert saved_tok > 0
+
+    sql_kept, _ = select_relevant_mcp_schemas(
+        sample_schemas, "Validasi CREATE TABLE users (id INT);"
+    )
+    assert len(sql_kept) == 1
+    assert "sql" in str(sql_kept[0]["function"])
+
+    web_kept, _ = select_relevant_mcp_schemas(
+        sample_schemas, "Audit TLS untuk https://conduplex.my.id"
+    )
+    assert len(web_kept) == 1
+    assert "audit_web_target" in str(web_kept[0]["function"])
 
 
 @pytest.mark.asyncio

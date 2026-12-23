@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.capacity.limits import record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
-from app.chat.optimizer import optimize_turns, response_cache
+from app.chat.optimizer import (
+    optimize_turns,
+    response_cache,
+    select_relevant_mcp_schemas,
+)
 from app.chat.prompt import build_system_prompt
 from app.chat.provider import (
     ChatProvider,
@@ -186,7 +190,17 @@ async def generate_sse_reply(
     mcp_schemas: list[dict[str, object]] = []
     mcp_dispatch: dict[str, McpToolBinding] = {}
     if model.supports_tools:
-        mcp_schemas, mcp_dispatch = await load_allowed_mcp_tools(db, user_role=user_role)
+        all_mcp_schemas, mcp_dispatch = await load_allowed_mcp_tools(db, user_role=user_role)
+        latest_user_prompt = next(
+            (t.content for t in reversed(convo_turns) if t.role == "user"), ""
+        )
+        if opt_cfg.compress_context:
+            mcp_schemas, schema_saved = select_relevant_mcp_schemas(
+                all_mcp_schemas, latest_user_prompt, model.id
+            )
+            tokens_saved += schema_saved
+        else:
+            mcp_schemas = all_mcp_schemas
     tools = (
         build_enabled_tool_schemas(
             tool_flags, has_files=bool(seen_files), mcp_schemas=mcp_schemas
@@ -197,7 +211,6 @@ async def generate_sse_reply(
 
     cache_eligible = (
         opt_cfg.response_cache
-        and not tools
         and not seen_files
         and not attached_images
         and model.temperature <= 0.4

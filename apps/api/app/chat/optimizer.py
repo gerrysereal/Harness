@@ -74,7 +74,9 @@ def compress_text_deterministic(text: str, max_chars: int = 12_000) -> str:
     return joined[:head] + "\n[...konteks dipangkas hemat token...]\n" + joined[-tail:]
 
 
-def compress_tool_output(text: str, max_chars: int = 5000) -> str:
+def compress_tool_output(
+    text: str, max_chars: int = 5000, *, track_savings: bool = True
+) -> str:
     """Compress verbose tool output (75% head + 25% tail) while preserving evidence."""
     if not text:
         return ""
@@ -96,11 +98,71 @@ def compress_tool_output(text: str, max_chars: int = 5000) -> str:
         prev_line = stripped
         lines.append(stripped)
     joined = "\n".join(lines).strip()
-    if len(joined) <= max_chars:
-        return joined
-    head = (max_chars * 3) // 4
-    tail = max_chars - head
-    return joined[:head] + "\n[...output tool dipangkas...]\n" + joined[-tail:]
+    if len(joined) > max_chars:
+        head = (max_chars * 3) // 4
+        tail = max_chars - head
+        result = joined[:head] + "\n[...output tool dipangkas...]\n" + joined[-tail:]
+    else:
+        result = joined
+    if track_savings and len(result) < len(text):
+        saved = max(0, count_tokens(text) - count_tokens(result))
+        if saved > 0:
+            response_cache.record_compression_saved(saved)
+    return result
+
+
+_SQL_TRIGGER_RE = re.compile(
+    r"\b(sql|ddl|create\s+table|alter\s+table|drop\s+table|skema|schema|database|postgres|mysql|tabel)\b",
+    re.IGNORECASE,
+)
+_WEB_AUDIT_TRIGGER_RE = re.compile(
+    r"(https?://|github\.com|\b(audit|security|keamanan|tls|ssl|header|headers|csp|cors|probe|scan|nuclei|repo|repository|vulnerab|celah|pentest|cek\s+web)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_MCP_RE = re.compile(r"\b(mcp|alat|tool|tools)\b", re.IGNORECASE)
+
+
+def select_relevant_mcp_schemas(
+    schemas: list[dict[str, object]],
+    prompt_text: str,
+    model_id: str | None = None,
+) -> tuple[list[dict[str, object]], int]:
+    """Attach only relevant MCP tool schemas to save tokens & prevent tool hallucination."""
+    if not schemas:
+        return [], 0
+    text = prompt_text or ""
+    if _EXPLICIT_MCP_RE.search(text):
+        return schemas, 0
+
+    want_sql = bool(_SQL_TRIGGER_RE.search(text))
+    want_web = bool(_WEB_AUDIT_TRIGGER_RE.search(text))
+    selected: list[dict[str, object]] = []
+    prompt_words = {w for w in re.findall(r"[a-z0-9_]{3,}", text.lower())}
+
+    for item in schemas:
+        fn = item.get("function")
+        name = str(fn.get("name", "")).lower() if isinstance(fn, dict) else ""
+        if "sql" in name or "database" in name:
+            if want_sql:
+                selected.append(item)
+            continue
+        if any(k in name for k in ("web", "repo", "github", "nuclei", "devsecops", "audit")):
+            if want_web:
+                selected.append(item)
+            continue
+        # Custom external MCP tools: include if any tool/server keyword overlaps prompt
+        tokens = set(re.findall(r"[a-z0-9]{3,}", name.replace("_", " ")))
+        if tokens & prompt_words:
+            selected.append(item)
+
+    if len(selected) < len(schemas):
+        before = count_tokens(json.dumps(schemas, ensure_ascii=False), model_id)
+        after = count_tokens(json.dumps(selected, ensure_ascii=False), model_id) if selected else 0
+        saved = max(0, before - after)
+        if saved > 0:
+            response_cache.record_compression_saved(saved)
+        return selected, saved
+    return selected, 0
 
 
 def optimize_turns(
