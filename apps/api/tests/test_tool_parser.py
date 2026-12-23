@@ -235,7 +235,7 @@ async def test_guaranteed_final_synthesis_after_max_tool_rounds(
             headers={"X-CSRF-Token": csrf},
         )
         assert res.status_code == 200
-        assert spy.calls == 4  # 3 tool rounds + 1 guaranteed tools=None synthesis
+        assert spy.calls == 3  # 2 tool rounds + 1 guaranteed tools=None synthesis
         msgs = (await client.get(f"/conversations/{conv_id}/messages")).json()
         assert len(msgs) == 2
         assert "Ringkasan akhir" in msgs[1]["content"]

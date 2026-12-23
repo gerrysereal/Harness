@@ -1,9 +1,11 @@
+import asyncio
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import record_usage
@@ -23,6 +25,7 @@ from app.chat.provider import (
 from app.chat.sse import format_sse
 from app.chat.tool_parser import XmlToolStreamFilter, parse_text_tool_calls
 from app.config import get_settings
+from app.db import get_session_factory
 from app.files.context import build_attached_file_context, load_attached_images
 from app.models import Conversation, Message, ModelConfig
 from app.models.user import utcnow
@@ -31,6 +34,7 @@ from app.tools.mcp_client import McpToolBinding, load_allowed_mcp_tools
 from app.tools.runner import build_enabled_tool_schemas, execute_tool
 from app.tools.settings import get_guard_settings, get_optimizer_settings, get_tool_flags
 
+logger = logging.getLogger("harness.chat")
 _default_provider = OpenAICompatibleProvider()
 
 
@@ -257,6 +261,13 @@ async def generate_sse_reply(
         )
         return
 
+    # Detach loaded ORM instances (model, MCP servers) and release the read transaction
+    # before long upstream LLM streaming so DB pool connections do not idle-in-transaction.
+    conv_id = conv.id
+    model_id = model.id
+    db.expunge_all()
+    await db.rollback()
+
     ticket = model_queue.enqueue(model.id, model.concurrency_limit)
     try:
         async for pos in ticket.wait_positions():
@@ -295,7 +306,7 @@ async def generate_sse_reply(
         )
 
         last_round_called_tools = False
-        for _round in range(3):
+        for _round in range(2):
             last_round_called_tools = False
             pending_calls: dict[int, dict[str, str]] = {}
             round_deltas: list[str] = []
@@ -455,20 +466,50 @@ async def generate_sse_reply(
         else:
             tokens_out = count_tokens(full_text, model.id)
         status_label = "ok" if finished_ok else ("error" if had_error else "cancelled")
-        assistant_msg: Message | None = None
-        if full_text:
-            assistant_msg = Message(
-                conversation_id=conv.id,
-                user_id=user_id,
-                role="assistant",
-                content=full_text,
-                token_count=tokens_out,
-                model_id=model.id,
-            )
-            conv.updated_at = utcnow()
-            db.add(assistant_msg)
-            await db.commit()
-            await db.refresh(assistant_msg)
+        assistant_msg_id: uuid.UUID | None = None
+
+        async def _persist_reply(session: AsyncSession) -> uuid.UUID | None:
+            saved_id: uuid.UUID | None = None
+            if full_text:
+                msg = Message(
+                    conversation_id=conv_id,
+                    user_id=user_id,
+                    role="assistant",
+                    content=full_text,
+                    token_count=tokens_out,
+                    model_id=model_id,
+                )
+                session.add(msg)
+                await session.execute(
+                    update(Conversation)
+                    .where(Conversation.id == conv_id)
+                    .values(updated_at=utcnow())
+                )
+                await session.commit()
+                saved_id = msg.id
+            if ticket.granted:
+                await record_usage(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conv_id,
+                    model_id=model_id,
+                    tokens_in=prompt_tokens_final,
+                    tokens_out=tokens_out,
+                    latency_ms=latency_ms,
+                    status_label=status_label,
+                )
+            return saved_id
+
+        try:
+            assistant_msg_id = await asyncio.shield(_persist_reply(db))
+        except Exception as exc:
+            logger.warning("Primary DB session commit failed (%s), retrying fresh session", exc)
+            try:
+                async with get_session_factory()() as fresh_db:
+                    assistant_msg_id = await asyncio.shield(_persist_reply(fresh_db))
+            except Exception as exc2:
+                logger.error("Fresh DB session commit failed: %s", exc2)
+
         if finished_ok and full_text and cache_eligible and not used_tools:
             response_cache.put(
                 cache_key,
@@ -477,23 +518,12 @@ async def generate_sse_reply(
                 tokens_out,
                 ttl_sec=opt_cfg.cache_ttl_sec,
             )
-        if ticket.granted:
-            await record_usage(
-                db,
-                user_id=user_id,
-                conversation_id=conv.id,
-                model_id=model.id,
-                tokens_in=prompt_tokens_final,
-                tokens_out=tokens_out,
-                latency_ms=latency_ms,
-                status_label=status_label,
-            )
         if finished_ok:
             yield format_sse(
                 "done",
                 {
-                    "message_id": str(assistant_msg.id) if assistant_msg else None,
-                    "model_id": model.id,
+                    "message_id": str(assistant_msg_id) if assistant_msg_id else None,
+                    "model_id": model_id,
                     "token_count": tokens_out,
                     "latency_ms": latency_ms,
                 },

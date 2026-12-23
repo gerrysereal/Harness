@@ -153,7 +153,38 @@ export function ChatPanel({
       const fresh = await apiFetch<MessageItem[]>(`/conversations/${convId}/messages`).catch(
         () => null,
       );
-      if (fresh) setMessages(fresh);
+      if (fresh) {
+        const lastIsAssistant = fresh.length > 0 && fresh[fresh.length - 1]?.role === "assistant";
+        if (!lastIsAssistant && acc.trim()) {
+          setMessages([
+            ...fresh,
+            {
+              id: `local-${Date.now()}`,
+              conversation_id: convId,
+              role: "assistant",
+              content: acc,
+              token_count: 0,
+              model_id: selectedModel || null,
+              created_at: new Date().toISOString(),
+            },
+          ]);
+        } else {
+          setMessages(fresh);
+        }
+      } else if (acc.trim()) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `local-${Date.now()}`,
+            conversation_id: convId,
+            role: "assistant",
+            content: acc,
+            token_count: 0,
+            model_id: selectedModel || null,
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
       onActivity();
     }
   }

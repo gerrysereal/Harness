@@ -23,7 +23,11 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         settings = get_settings()
-        _engine = create_async_engine(settings.async_database_url, pool_pre_ping=True)
+        url = settings.async_database_url
+        kwargs: dict[str, object] = {"pool_pre_ping": True}
+        if not url.startswith("sqlite"):
+            kwargs["pool_recycle"] = 240
+        _engine = create_async_engine(url, **kwargs)
     return _engine
 
 
