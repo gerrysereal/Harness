@@ -27,6 +27,8 @@ export interface ChatMeta {
   budget_tokens: number;
   dropped_turns: number;
   summarized: boolean;
+  cache_hit?: boolean;
+  tokens_saved?: number;
 }
 
 export interface SseEvent {

@@ -268,6 +268,9 @@ async def generate_sse_reply(
                 "message_id": str(cached_msg.id),
                 "model_id": model.id,
                 "token_count": cached.tokens_out,
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "tokens_saved": cached.tokens_in + cached.tokens_out + tokens_saved,
                 "latency_ms": latency_ms,
                 "cache_hit": True,
             },
@@ -416,10 +419,13 @@ async def generate_sse_reply(
                     mcp_dispatch=mcp_dispatch,
                     actor_role=user_role,
                 )
+                binding = mcp_dispatch.get(call["name"])
                 yield format_sse(
                     "tool_result",
                     {
                         "name": call["name"],
+                        "server": binding.server.name if binding else "built-in",
+                        "tool": binding.tool_name if binding else call["name"],
                         "seen": [s.to_dict() for s in tool_seen],
                     },
                 )
@@ -538,6 +544,10 @@ async def generate_sse_reply(
                     "message_id": str(assistant_msg_id) if assistant_msg_id else None,
                     "model_id": model_id,
                     "token_count": tokens_out,
+                    "tokens_in": prompt_tokens_final,
+                    "tokens_out": tokens_out,
+                    "tokens_saved": tokens_saved,
                     "latency_ms": latency_ms,
+                    "cache_hit": False,
                 },
             )

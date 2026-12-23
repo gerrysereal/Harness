@@ -54,6 +54,8 @@ export function ChatPanel({
   const [attachedFiles, setAttachedFiles] = useState<FileItem[]>([]);
   const [seenFiles, setSeenFiles] = useState<SeenFileRecord[]>([]);
   const [activeTool, setActiveTool] = useState<string | null>(null);
+  const [usedTools, setUsedTools] = useState<Array<{ server: string; tool: string }>>([]);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [guardNotice, setGuardNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -69,6 +71,7 @@ export function ChatPanel({
     setError(null);
     setMeta(null);
     setSeenFiles([]);
+    setUsedTools([]);
     setGuardNotice(null);
     setReasoningText("");
     apiFetch<MessageItem[]>(`/conversations/${convId}/messages`)
@@ -85,6 +88,18 @@ export function ChatPanel({
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, streamingText]);
 
+  useEffect(() => {
+    if (!streaming) {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [streaming]);
+
   async function runStream(path: string, body: Record<string, unknown>) {
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -94,6 +109,7 @@ export function ChatPanel({
     setReasoningText("");
     setQueuePos(0);
     setActiveTool(null);
+    setUsedTools([]);
     setSeenFiles([]);
     setGuardNotice(null);
     setError(null);
@@ -124,6 +140,15 @@ export function ChatPanel({
             setActiveTool(clean);
           } else if (ev.event === "tool_result") {
             setActiveTool(null);
+            if (typeof ev.data.tool === "string" && typeof ev.data.server === "string") {
+              const server = ev.data.server;
+              const tool = ev.data.tool;
+              setUsedTools((prev) =>
+                prev.some((x) => x.server === server && x.tool === tool)
+                  ? prev
+                  : [...prev, { server, tool }],
+              );
+            }
             if (Array.isArray(ev.data.seen)) {
               setSeenFiles((prev) => [...prev, ...(ev.data.seen as SeenFileRecord[])]);
             }
@@ -254,12 +279,38 @@ export function ChatPanel({
           <span className="truncate text-sm font-medium">{convTitle}</span>
         </div>
         {meta && (
-          <span
-            className="shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[11px]"
-            style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
-          >
-            {meta.prompt_tokens} / {meta.budget_tokens} tok
-          </span>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            {meta.cache_hit && (
+              <span
+                className="rounded-full border px-2 py-0.5 font-semibold"
+                style={{
+                  background: "var(--accent-soft)",
+                  borderColor: "var(--accent)",
+                  color: "var(--ok)",
+                }}
+              >
+                Cache HIT · 0 tok
+              </span>
+            )}
+            {(meta.tokens_saved ?? 0) > 0 && (
+              <span
+                className="rounded-full border px-2 py-0.5"
+                style={{
+                  background: "var(--surface-muted)",
+                  borderColor: "var(--border)",
+                  color: "var(--ok)",
+                }}
+              >
+                Hemat {(meta.tokens_saved ?? 0).toLocaleString()} tok
+              </span>
+            )}
+            <span
+              className="rounded-full px-2.5 py-0.5"
+              style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
+            >
+              {meta.prompt_tokens} / {meta.budget_tokens} tok
+            </span>
+          </div>
         )}
       </header>
 
@@ -299,6 +350,24 @@ export function ChatPanel({
           <div className="flex-1 overflow-y-auto px-4 pb-8 pt-6">
             <div className="mx-auto max-w-3xl space-y-6">
               <ContextSeenCard records={seenFiles} t={t} />
+              {usedTools.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {usedTools.map((ut) => (
+                    <span
+                      key={`${ut.server}:${ut.tool}`}
+                      className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono"
+                      style={{
+                        background: "var(--surface-muted)",
+                        borderColor: "var(--border)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      <span>{ut.server === "built-in" ? "Alat:" : `Sandbox (${ut.server}):`}</span>
+                      <span>{ut.tool}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
               {guardNotice && (
                 <div
                   className="rounded-xl border px-3.5 py-2 text-xs"
@@ -425,6 +494,11 @@ export function ChatPanel({
                         {m.model_id && (
                           <span className="font-mono text-[11px] opacity-70">{m.model_id}</span>
                         )}
+                        {m.token_count > 0 && (
+                          <span className="font-mono text-[11px] opacity-60">
+                            · {m.token_count} tok
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -468,9 +542,27 @@ export function ChatPanel({
                         copiedLabel={t.copied}
                       />
                     ) : (
-                      <p className="pt-1 text-sm" style={{ color: "var(--ink-muted)" }}>
-                        {queuePos > 0 ? `${t.queuePrefix}${queuePos} — ${t.streaming}` : t.streaming}
-                      </p>
+                      <div
+                        className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs"
+                        style={{
+                          background: "var(--surface-muted)",
+                          borderColor: "var(--border)",
+                          color: "var(--ink-muted)",
+                        }}
+                      >
+                        <span
+                          className="h-2 w-2 animate-pulse rounded-full"
+                          style={{ background: "var(--accent)" }}
+                        />
+                        <span>
+                          {queuePos > 0
+                            ? `${t.queuePrefix}${queuePos} — ${t.streaming}`
+                            : activeTool
+                              ? `Menjalankan alat: ${activeTool}...`
+                              : "Menunggu respons model..."}
+                          {elapsedSec > 0 ? ` (${elapsedSec} dtk)` : ""}
+                        </span>
+                      </div>
                     )}
                   </div>
                 </div>

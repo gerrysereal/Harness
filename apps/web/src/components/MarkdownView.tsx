@@ -101,14 +101,26 @@ function renderTextLines(content: string): ReactNode {
   return lines.map((line, i) => {
     const trimmed = line.trim();
     if (!trimmed) return <div key={i} className="h-2" />;
-    if (trimmed.startsWith("### ")) {
-      return <h3 key={i} className="mt-3 text-base font-semibold">{renderInline(trimmed.slice(4))}</h3>;
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      return <hr key={i} className="my-3 border-t" style={{ borderColor: "var(--border)" }} />;
     }
-    if (trimmed.startsWith("## ")) {
-      return <h2 key={i} className="mt-4 text-lg font-semibold">{renderInline(trimmed.slice(3))}</h2>;
-    }
-    if (trimmed.startsWith("# ")) {
-      return <h1 key={i} className="mt-4 text-xl font-bold">{renderInline(trimmed.slice(2))}</h1>;
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1]?.length ?? 3;
+      const headingText = headingMatch[2] ?? "";
+      const cls =
+        level === 1
+          ? "mt-4 text-xl font-bold"
+          : level === 2
+            ? "mt-4 text-lg font-semibold"
+            : level === 3
+              ? "mt-3 text-base font-semibold"
+              : "mt-2.5 text-sm font-semibold";
+      return (
+        <div key={i} className={cls} role="heading" aria-level={level}>
+          {renderInline(headingText)}
+        </div>
+      );
     }
     if (trimmed.startsWith("> ")) {
       return (
@@ -126,6 +138,17 @@ function renderTextLines(content: string): ReactNode {
         <div key={i} className="flex gap-2 pl-1">
           <span style={{ color: "var(--accent)" }}>•</span>
           <span className="flex-1">{renderInline(trimmed.replace(/^[-*]\s+/, ""))}</span>
+        </div>
+      );
+    }
+    const numMatch = /^(\d+\.)\s+(.+)$/.exec(trimmed);
+    if (numMatch) {
+      return (
+        <div key={i} className="flex gap-2 pl-1">
+          <span className="shrink-0 font-medium" style={{ color: "var(--accent)" }}>
+            {numMatch[1]}
+          </span>
+          <span className="flex-1">{renderInline(numMatch[2] ?? "")}</span>
         </div>
       );
     }

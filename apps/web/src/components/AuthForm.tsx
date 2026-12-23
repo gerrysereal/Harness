@@ -59,14 +59,27 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
               {mode === "signup" ? t.signupTitle : t.loginTitle}
             </h1>
           </div>
-          <button
-            type="button"
-            onClick={() => setLocale(locale === "id" ? "en" : "id")}
-            className="rounded-lg border px-2.5 py-1 text-xs font-medium"
-            style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
+          <div
+            className="inline-flex items-center rounded-lg border p-0.5 text-xs font-medium"
+            style={{ borderColor: "var(--border)", background: "var(--bg)" }}
+            role="group"
+            aria-label="Language"
           >
-            {locale === "id" ? "EN" : "ID"}
-          </button>
+            {(["id", "en"] as const).map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                onClick={() => setLocale(lang)}
+                className="rounded-md px-2 py-0.5 uppercase transition"
+                style={{
+                  background: locale === lang ? "var(--accent)" : "transparent",
+                  color: locale === lang ? "var(--accent-ink)" : "var(--ink-muted)",
+                }}
+              >
+                {lang}
+              </button>
+            ))}
+          </div>
         </div>
         <form onSubmit={onSubmit} className="mt-6 space-y-4">
           {mode === "signup" && (

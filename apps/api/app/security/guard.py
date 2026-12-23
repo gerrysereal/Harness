@@ -79,6 +79,11 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
 )
 
+_PLACEHOLDER_SECRET_RE = re.compile(
+    r"(?i)^(?:your[_-]?|my[_-]?|example|dummy|changeme|replace[_-]?|placeholder|"
+    r"secret[_-]?here|password[_-]?here|xxx+|test[_-]?|<[^>]+>|\$\{[^}]+\}|\[REDACTED)"
+)
+
 _CARD_CANDIDATE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
@@ -144,6 +149,23 @@ def redact_secrets_and_pii(text: str) -> tuple[str, list[GuardFinding]]:
     seen_rules: set[str] = set()
 
     for rule_name, pattern, replacement in _SECRET_RULES:
+        if rule_name == "env_secret_assignment":
+            matched = False
+
+            def _mask_env(m: re.Match[str]) -> str:
+                nonlocal matched
+                val = m.group(3)
+                if _PLACEHOLDER_SECRET_RE.search(val):
+                    return m.group(0)
+                matched = True
+                return f"{m.group(1)}{m.group(2)}[REDACTED_SECRET]{m.group(4)}"
+
+            sanitized = pattern.sub(_mask_env, sanitized)
+            if matched and rule_name not in seen_rules:
+                seen_rules.add(rule_name)
+                findings.append(GuardFinding(category="secret", rule=rule_name, severity="high"))
+            continue
+
         updated, count = pattern.subn(replacement, sanitized)
         if count > 0:
             sanitized = updated

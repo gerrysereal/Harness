@@ -206,14 +206,27 @@ export function WorkspaceShell() {
                   <IconMoon className="h-4 w-4" />
                 )}
               </button>
-              <button
-                type="button"
-                onClick={() => setLocale(locale === "id" ? "en" : "id")}
-                className="rounded-lg px-2 py-1 text-[11px] font-medium transition hover:bg-[var(--surface-muted)]"
-                style={{ color: "var(--ink-muted)" }}
+              <div
+                className="inline-flex items-center rounded-lg border p-0.5 text-[11px] font-medium"
+                style={{ borderColor: "var(--border)", background: "var(--bg)" }}
+                role="group"
+                aria-label="Language"
               >
-                {locale === "id" ? "EN" : "ID"}
-              </button>
+                {(["id", "en"] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => setLocale(lang)}
+                    className="rounded-md px-1.5 py-0.5 uppercase transition"
+                    style={{
+                      background: locale === lang ? "var(--accent)" : "transparent",
+                      color: locale === lang ? "var(--accent-ink)" : "var(--ink-muted)",
+                    }}
+                  >
+                    {lang}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
