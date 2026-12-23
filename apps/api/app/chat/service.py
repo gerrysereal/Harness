@@ -21,6 +21,7 @@ from app.chat.provider import (
     ToolCallDeltaEvent,
 )
 from app.chat.sse import format_sse
+from app.chat.tool_parser import might_be_tool_tag_prefix, parse_text_tool_calls
 from app.config import get_settings
 from app.files.context import build_attached_file_context
 from app.models import Conversation, Message, ModelConfig
@@ -272,16 +273,39 @@ async def generate_sse_reply(
                 },
             )
 
+        valid_tool_names: set[str] | None = (
+            {
+                str(t["function"]["name"])
+                for t in tools
+                if isinstance(t.get("function"), dict) and t["function"].get("name")
+            }
+            if tools
+            else None
+        )
+
         for _round in range(3):
             pending_calls: dict[int, dict[str, str]] = {}
             round_deltas: list[str] = []
+            prefix_buf: list[str] = []
+            buffering_prefix = bool(tools)
             async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=tools):
                 if isinstance(ev, ReasoningDeltaEvent):
                     yield format_sse("reasoning", {"content": ev.content})
                 elif isinstance(ev, DeltaEvent):
-                    round_deltas.append(ev.content)
-                    chunks.append(ev.content)
-                    yield format_sse("delta", {"content": ev.content})
+                    if buffering_prefix:
+                        prefix_buf.append(ev.content)
+                        joined_prefix = "".join(prefix_buf)
+                        if might_be_tool_tag_prefix(joined_prefix):
+                            continue
+                        buffering_prefix = False
+                        round_deltas.append(joined_prefix)
+                        chunks.append(joined_prefix)
+                        yield format_sse("delta", {"content": joined_prefix})
+                        prefix_buf.clear()
+                    else:
+                        round_deltas.append(ev.content)
+                        chunks.append(ev.content)
+                        yield format_sse("delta", {"content": ev.content})
                 elif isinstance(ev, ToolCallDeltaEvent):
                     entry = pending_calls.setdefault(
                         ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
@@ -309,6 +333,59 @@ async def generate_sse_reply(
                         prompt_tokens_final = ev.prompt_tokens
                     if ev.completion_tokens is not None:
                         completion_tokens = ev.completion_tokens
+
+            if prefix_buf:
+                raw_buffered = "".join(prefix_buf)
+                parsed_calls, clean_text = parse_text_tool_calls(
+                    raw_buffered, valid_names=valid_tool_names
+                )
+                if parsed_calls:
+                    for idx, pc in enumerate(parsed_calls):
+                        pending_calls[idx] = {
+                            "id": f"xml_call_{idx}",
+                            "name": pc.name,
+                            "args": pc.arguments_json,
+                        }
+                        yield format_sse(
+                            "tool_call",
+                            {
+                                "index": idx,
+                                "id": f"xml_call_{idx}",
+                                "name": pc.name,
+                                "arguments_delta": pc.arguments_json,
+                            },
+                        )
+                    if clean_text:
+                        chunks.append(clean_text)
+                        yield format_sse("delta", {"content": clean_text})
+                else:
+                    round_deltas.append(raw_buffered)
+                    chunks.append(raw_buffered)
+                    yield format_sse("delta", {"content": raw_buffered})
+            elif not pending_calls and tools and round_deltas:
+                raw_round = "".join(round_deltas)
+                parsed_calls, clean_text = parse_text_tool_calls(
+                    raw_round, valid_names=valid_tool_names
+                )
+                if parsed_calls:
+                    for idx, pc in enumerate(parsed_calls):
+                        pending_calls[idx] = {
+                            "id": f"xml_call_{idx}",
+                            "name": pc.name,
+                            "args": pc.arguments_json,
+                        }
+                        yield format_sse(
+                            "tool_call",
+                            {
+                                "index": idx,
+                                "id": f"xml_call_{idx}",
+                                "name": pc.name,
+                                "arguments_delta": pc.arguments_json,
+                            },
+                        )
+                    chunks = [clean_text] if clean_text else []
+                    round_deltas.clear()
+
             if not pending_calls or round_deltas:
                 break
             for idx in sorted(pending_calls):
@@ -332,7 +409,14 @@ async def generate_sse_reply(
                     },
                 )
                 convo_turns.append(
-                    ChatTurn(role="user", content=f"Hasil alat {call['name']}:\n{out}")
+                    ChatTurn(
+                        role="user",
+                        content=(
+                            f"Hasil alat {call['name']}:\n{out}\n\n"
+                            "Jawab pertanyaan pengguna secara jelas dari hasil alat di atas. "
+                            "Jangan ulangi tag <function=...> atau <tool_call>."
+                        ),
+                    )
                 )
         finished_ok = True
     finally:

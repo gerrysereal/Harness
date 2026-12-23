@@ -175,7 +175,7 @@ async def sync_mcp_server_tools(
         await db.refresh(server)
         return compact, None
     except Exception as exc:
-        server.last_error = str(exc)[:300]
+        server.last_error = (str(exc) or exc.__class__.__name__)[:300]
         await db.commit()
         await db.refresh(server)
         return parse_cached_tools(server), server.last_error
