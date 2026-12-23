@@ -478,18 +478,29 @@ export function ChatPanel({
                           {copiedId === m.id ? t.copied : t.copy}
                         </button>
                         {isLastAssistant && !streaming && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void runStream(`/conversations/${convId}/regenerate`, {
-                                model_id: selectedModel || undefined,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"
-                          >
-                            <IconRefresh className="h-3.5 w-3.5" />
-                            {t.regenerate}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendText("Lanjutkan persis dari bagian terakhir yang terpotong tanpa mengulang kode sebelumnya.")
+                              }
+                              className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"
+                            >
+                              Lanjutkan
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runStream(`/conversations/${convId}/regenerate`, {
+                                  model_id: selectedModel || undefined,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"
+                            >
+                              <IconRefresh className="h-3.5 w-3.5" />
+                              {t.regenerate}
+                            </button>
+                          </>
                         )}
                         {m.model_id && (
                           <span className="font-mono text-[11px] opacity-70">{m.model_id}</span>

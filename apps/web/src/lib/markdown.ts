@@ -20,7 +20,18 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
     lastIndex = fenceRe.lastIndex;
   }
   if (lastIndex < source.length) {
-    blocks.push({ type: "text", content: source.slice(lastIndex) });
+    const tail = source.slice(lastIndex);
+    const unclosed = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
+    if (unclosed) {
+      if (unclosed[1]) blocks.push({ type: "text", content: unclosed[1] });
+      blocks.push({
+        type: "code",
+        lang: unclosed[2] || "text",
+        code: (unclosed[3] ?? "").replace(/\n$/, ""),
+      });
+    } else {
+      blocks.push({ type: "text", content: tail });
+    }
   }
   return blocks;
 }
