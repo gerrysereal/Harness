@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, KeyboardEvent, useState } from "react";
+import { ChangeEvent, ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, useState } from "react";
 
 import { IconArrowUp, IconPaperclip, IconStop } from "@/components/Icons";
 import { apiFetch } from "@/lib/api";
@@ -8,8 +8,16 @@ import { ModelPublic } from "@/lib/chat";
 import { FileItem, uploadFileMultipart } from "@/lib/files";
 import { Messages } from "@/lib/i18n";
 
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
 const ACCEPT_ATTR =
-  ".txt,.md,.csv,.pdf,.docx,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.sql,.html,.css";
+  ".png,.jpg,.jpeg,.webp,.gif,.txt,.md,.csv,.pdf,.docx,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.sql,.html,.css";
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
+
+function isImageFile(f: FileItem): boolean {
+  return IMAGE_EXTS.has((f.extension || "").toLowerCase());
+}
 
 interface ChatComposerProps {
   convId: string;
@@ -43,12 +51,10 @@ export function ChatComposer({
   t,
 }: ChatComposerProps) {
   const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [fileErr, setFileErr] = useState<string | null>(null);
 
-  async function onPickFile(e: ChangeEvent<HTMLInputElement>) {
-    const picked = e.target.files?.[0];
-    e.target.value = "";
-    if (!picked) return;
+  async function uploadAndAttach(picked: File) {
     setUploading(true);
     setFileErr(null);
     try {
@@ -63,6 +69,41 @@ export function ChatComposer({
     } finally {
       setUploading(false);
     }
+  }
+
+  async function onPickFile(e: ChangeEvent<HTMLInputElement>) {
+    const picked = e.target.files?.[0];
+    e.target.value = "";
+    if (!picked) return;
+    await uploadAndAttach(picked);
+  }
+
+  function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const ext = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const file = new File([blob], `screenshot-${Date.now()}.${ext}`, { type: blob.type });
+        void uploadAndAttach(file);
+        return;
+      }
+    }
+  }
+
+  function onDragOver(e: DragEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!dragging) setDragging(true);
+  }
+
+  function onDrop(e: DragEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setDragging(false);
+    const picked = e.dataTransfer?.files?.[0];
+    if (picked) void uploadAndAttach(picked);
   }
 
   async function onDetach(fileId: string) {
@@ -85,10 +126,13 @@ export function ChatComposer({
   return (
     <form
       onSubmit={onSubmit}
+      onDragOver={onDragOver}
+      onDragLeave={() => setDragging(false)}
+      onDrop={onDrop}
       className="w-full rounded-[var(--radius-lg)] border p-3 transition-colors focus-within:border-[var(--accent)]"
       style={{
         background: "var(--surface)",
-        borderColor: "var(--border-strong)",
+        borderColor: dragging ? "var(--accent)" : "var(--border-strong)",
         boxShadow: "var(--shadow-composer)",
       }}
     >
@@ -97,11 +141,21 @@ export function ChatComposer({
           {attachedFiles.map((f) => (
             <span
               key={f.id}
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs"
+              className="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs"
               style={{ background: "var(--surface-muted)", borderColor: "var(--border)" }}
             >
+              {isImageFile(f) && (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={`${API_BASE}/files/${f.id}/content`}
+                  alt={f.original_name}
+                  className="h-6 w-6 rounded object-cover"
+                />
+              )}
               <span className="max-w-40 truncate font-medium">{f.original_name}</span>
-              <span style={{ color: "var(--ink-muted)" }}>{f.total_tokens} tok</span>
+              <span style={{ color: "var(--ink-muted)" }}>
+                {isImageFile(f) ? "IMG" : `${f.total_tokens} tok`}
+              </span>
               <button
                 type="button"
                 onClick={() => void onDetach(f.id)}
@@ -121,6 +175,7 @@ export function ChatComposer({
         value={input}
         onChange={(e) => onInputChange(e.target.value)}
         onKeyDown={onKeyDown}
+        onPaste={onPaste}
         placeholder={t.composerPlaceholder}
         className="max-h-44 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-6 outline-none placeholder:text-[var(--ink-muted)]"
       />

@@ -53,6 +53,7 @@ export function ChatPanel({
   const [queuePos, setQueuePos] = useState<number>(0);
   const [attachedFiles, setAttachedFiles] = useState<FileItem[]>([]);
   const [seenFiles, setSeenFiles] = useState<SeenFileRecord[]>([]);
+  const [activeTool, setActiveTool] = useState<string | null>(null);
   const [guardNotice, setGuardNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -92,6 +93,7 @@ export function ChatPanel({
     setStreamingText("");
     setReasoningText("");
     setQueuePos(0);
+    setActiveTool(null);
     setSeenFiles([]);
     setGuardNotice(null);
     setError(null);
@@ -115,14 +117,23 @@ export function ChatPanel({
               .filter(Boolean)
               .join(", ");
             setGuardNotice(`AI Guard (${String(ev.data.action ?? "warn")}): ${rules}`);
-          } else if (ev.event === "tool_result" && Array.isArray(ev.data.seen)) {
-            setSeenFiles((prev) => [...prev, ...(ev.data.seen as SeenFileRecord[])]);
+          } else if (ev.event === "tool_call" && typeof ev.data.name === "string" && ev.data.name) {
+            const clean = ev.data.name.includes("__")
+              ? (ev.data.name.split("__").slice(-1)[0] ?? ev.data.name)
+              : ev.data.name;
+            setActiveTool(clean);
+          } else if (ev.event === "tool_result") {
+            setActiveTool(null);
+            if (Array.isArray(ev.data.seen)) {
+              setSeenFiles((prev) => [...prev, ...(ev.data.seen as SeenFileRecord[])]);
+            }
           } else if (ev.event === "reasoning" && typeof ev.data.content === "string") {
             setQueuePos(0);
             accReasoning += ev.data.content;
             setReasoningText(accReasoning);
           } else if (ev.event === "delta" && typeof ev.data.content === "string") {
             setQueuePos(0);
+            setActiveTool(null);
             acc += ev.data.content;
             setStreamingText(acc);
           } else if (ev.event === "error" && typeof ev.data.message === "string") {
@@ -137,6 +148,7 @@ export function ChatPanel({
     } finally {
       setStreaming(false);
       setStreamingText("");
+      setActiveTool(null);
       setQueuePos(0);
       const fresh = await apiFetch<MessageItem[]>(`/conversations/${convId}/messages`).catch(
         () => null,
@@ -404,6 +416,19 @@ export function ChatPanel({
                           {reasoningText}
                         </p>
                       </details>
+                    )}
+                    {activeTool && (
+                      <div
+                        className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs"
+                        style={{
+                          background: "var(--surface-muted)",
+                          borderColor: "var(--border)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        <span className="h-2 w-2 animate-ping rounded-full" style={{ background: "var(--accent)" }} />
+                        <span>Menjalankan alat: {activeTool}...</span>
+                      </div>
                     )}
                     {streamingText ? (
                       <MarkdownView

@@ -8,6 +8,7 @@ from app.chat.prompt import SYSTEM_PROMPT
 class ChatTurn:
     role: str
     content: str
+    images: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

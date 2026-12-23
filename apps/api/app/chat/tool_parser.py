@@ -48,6 +48,53 @@ def might_be_tool_tag_prefix(text: str) -> bool:
     return False
 
 
+class XmlToolStreamFilter:
+    """Stream filter that suppresses leaked `<function=...>` / `<tool_call>` anywhere in a reply."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._in_tool_xml = False
+        self.suppressed_chunks: list[str] = []
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        if self._in_tool_xml:
+            self.suppressed_chunks.append(delta)
+            return ""
+
+        buf = self._pending + delta
+        self._pending = ""
+        lower = buf.lower()
+
+        # Check if a full start marker already appeared anywhere in buf.
+        hit_pos = -1
+        for marker in _TAG_PREFIXES:
+            idx = lower.find(marker)
+            if idx != -1 and (hit_pos == -1 or idx < hit_pos):
+                hit_pos = idx
+        if hit_pos != -1:
+            safe_before = buf[:hit_pos]
+            self._in_tool_xml = True
+            self.suppressed_chunks.append(buf[hit_pos:])
+            return safe_before
+
+        # Check if the tail could be an incomplete prefix of `<tool_call` or `<function=`.
+        last_lt = buf.rfind("<")
+        if last_lt != -1:
+            tail = lower[last_lt:]
+            if any(marker.startswith(tail) for marker in _TAG_PREFIXES):
+                self._pending = buf[last_lt:]
+                return buf[:last_lt]
+
+        return buf
+
+    def flush(self) -> tuple[str, str]:
+        safe_tail = self._pending
+        self._pending = ""
+        return safe_tail, "".join(self.suppressed_chunks)
+
+
 def _coerce_param_value(raw: str) -> Any:
     val = raw
     if val.startswith("\r\n"):

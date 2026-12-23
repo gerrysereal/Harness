@@ -7,7 +7,7 @@ import { FileItem, uploadFileMultipart } from "@/lib/files";
 import { Messages } from "@/lib/i18n";
 
 const ACCEPT_ATTR =
-  ".txt,.md,.csv,.pdf,.docx,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.sql,.html,.css";
+  ".png,.jpg,.jpeg,.webp,.gif,.txt,.md,.csv,.pdf,.docx,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.sql,.html,.css";
 
 export function FileTray({
   convId,

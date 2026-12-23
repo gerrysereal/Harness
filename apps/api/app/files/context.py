@@ -1,3 +1,4 @@
+import base64
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -5,6 +6,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.files.storage import IMAGE_MIME_BY_EXT, is_image_extension, resolve_user_storage_path
 from app.models import ConversationFile, FileChunk, UploadedFile
 
 
@@ -117,3 +119,40 @@ async def build_attached_file_context(
         )
 
     return "\n\n".join(blocks), seen
+
+
+async def load_attached_images(
+    db: AsyncSession,
+    conv_id: uuid.UUID,
+    user_id: uuid.UUID,
+    *,
+    max_images: int = 3,
+    max_bytes_each: int = 4 * 1024 * 1024,
+) -> list[str]:
+    """Return base64 data URIs for image attachments scoped to the current user."""
+    stmt = (
+        select(UploadedFile)
+        .join(ConversationFile, ConversationFile.file_id == UploadedFile.id)
+        .where(
+            ConversationFile.conversation_id == conv_id,
+            ConversationFile.user_id == user_id,
+            UploadedFile.user_id == user_id,
+        )
+        .order_by(ConversationFile.attached_at.desc())
+    )
+    files = list((await db.scalars(stmt)).all())
+    urls: list[str] = []
+    for f in files:
+        if len(urls) >= max_images:
+            break
+        if not is_image_extension(f.extension) or f.size_bytes > max_bytes_each:
+            continue
+        disk_path = resolve_user_storage_path(f.stored_rel_path)
+        if not disk_path.exists():
+            continue
+        raw = disk_path.read_bytes()
+        mime = IMAGE_MIME_BY_EXT.get(f.extension.lower(), "image/png")
+        b64 = base64.b64encode(raw).decode("ascii")
+        urls.append(f"data:{mime};base64,{b64}")
+    urls.reverse()
+    return urls

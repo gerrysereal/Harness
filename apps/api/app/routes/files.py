@@ -1,6 +1,7 @@
 import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,10 +9,13 @@ from app.config import get_settings
 from app.db import get_db
 from app.files.chunking import chunk_text
 from app.files.storage import (
+    IMAGE_MIME_BY_EXT,
     extract_text_isolated,
+    is_image_extension,
     resolve_user_storage_path,
     safe_original_name,
     save_upload,
+    validate_image_magic,
 )
 from app.models import Conversation, ConversationFile, FileChunk, UploadedFile
 from app.schemas.files import FileOut
@@ -27,19 +31,31 @@ async def upload_file(
     db: AsyncSession = Depends(get_db),
 ) -> FileOut:
     rel_path, disk_path, ext, size_bytes = await save_upload(auth.user.id, file)
+    is_img = is_image_extension(ext)
     try:
-        text = await extract_text_isolated(disk_path, ext)
+        if is_img:
+            validate_image_magic(disk_path, ext)
+            kb = max(1, size_bytes // 1024)
+            img_name = safe_original_name(file.filename or "image")
+            text = f"[Gambar terlampir: {img_name} ({ext}, {kb} KB)]"
+        else:
+            text = await extract_text_isolated(disk_path, ext)
     except Exception:
         disk_path.unlink(missing_ok=True)
         raise
 
     chunks = chunk_text(text, max_chunk_tokens=get_settings().max_chunk_tokens)
-    total_tokens = sum(c.token_count for c in chunks)
+    total_tokens = 256 if is_img else sum(c.token_count for c in chunks)
+    mime = (
+        IMAGE_MIME_BY_EXT.get(ext, "image/png")
+        if is_img
+        else (file.content_type or "application/octet-stream")[:120]
+    )
     record = UploadedFile(
         user_id=auth.user.id,
         original_name=safe_original_name(file.filename or "file"),
         stored_rel_path=rel_path,
-        content_type=(file.content_type or "application/octet-stream")[:120],
+        content_type=mime,
         extension=ext,
         size_bytes=size_bytes,
         total_tokens=total_tokens,
@@ -76,6 +92,27 @@ async def list_files(
         )
     ).all()
     return [FileOut.model_validate(r) for r in rows]
+
+
+@router.get("/files/{file_id}/content")
+async def get_file_content(
+    file_id: uuid.UUID,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+) -> FileResponse:
+    record = await db.scalar(
+        select(UploadedFile).where(UploadedFile.id == file_id, UploadedFile.user_id == auth.user.id)
+    )
+    if record is None or not is_image_extension(record.extension):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    disk_path = resolve_user_storage_path(record.stored_rel_path)
+    if not disk_path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File missing on disk")
+    return FileResponse(
+        path=disk_path,
+        media_type=IMAGE_MIME_BY_EXT.get(record.extension, "application/octet-stream"),
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.delete("/files/{file_id}", status_code=status.HTTP_204_NO_CONTENT)

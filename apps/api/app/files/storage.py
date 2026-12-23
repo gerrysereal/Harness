@@ -9,6 +9,16 @@ from fastapi import HTTPException, UploadFile, status
 
 from app.config import get_settings
 
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({"png", "jpg", "jpeg", "webp", "gif"})
+
+IMAGE_MIME_BY_EXT: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
 ALLOWED_EXTENSIONS: frozenset[str] = frozenset(
     {
         "txt",
@@ -36,8 +46,31 @@ ALLOWED_EXTENSIONS: frozenset[str] = frozenset(
         "sh",
         "toml",
         "xml",
+        *IMAGE_EXTENSIONS,
     }
 )
+
+
+def is_image_extension(ext: str) -> bool:
+    return ext.lower().lstrip(".") in IMAGE_EXTENSIONS
+
+
+def validate_image_magic(path: Path, ext: str) -> None:
+    """Verify actual file header magic bytes match an allowed image format."""
+    with path.open("rb") as f:
+        head = f.read(16)
+    e = ext.lower().lstrip(".")
+    valid = (
+        (e == "png" and head.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (e in ("jpg", "jpeg") and head.startswith(b"\xff\xd8\xff"))
+        or (e == "gif" and (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")))
+        or (e == "webp" and len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    )
+    if not valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is invalid or corrupted",
+        )
 
 
 def sanitize_extension(filename: str) -> str:

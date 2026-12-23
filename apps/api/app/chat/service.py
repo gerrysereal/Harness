@@ -21,9 +21,9 @@ from app.chat.provider import (
     ToolCallDeltaEvent,
 )
 from app.chat.sse import format_sse
-from app.chat.tool_parser import might_be_tool_tag_prefix, parse_text_tool_calls
+from app.chat.tool_parser import XmlToolStreamFilter, parse_text_tool_calls
 from app.config import get_settings
-from app.files.context import build_attached_file_context
+from app.files.context import build_attached_file_context, load_attached_images
 from app.models import Conversation, Message, ModelConfig
 from app.models.user import utcnow
 from app.security.guard import GuardFinding, inspect_text
@@ -132,6 +132,7 @@ async def generate_sse_reply(
     file_context, seen_files = await build_attached_file_context(
         db, conv.id, user_id, max_file_tokens=int(usable_budget * 0.4)
     )
+    attached_images = await load_attached_images(db, conv.id, user_id)
     if file_context:
         doc_rep = inspect_text(
             file_context,
@@ -168,6 +169,15 @@ async def generate_sse_reply(
     had_error = False
     used_tools = False
     convo_turns = list(budget.messages)
+    if attached_images:
+        for i in range(len(convo_turns) - 1, -1, -1):
+            if convo_turns[i].role == "user":
+                convo_turns[i] = ChatTurn(
+                    role=convo_turns[i].role,
+                    content=convo_turns[i].content,
+                    images=tuple(attached_images),
+                )
+                break
     tool_flags = await get_tool_flags(db)
     mcp_schemas: list[dict[str, object]] = []
     mcp_dispatch: dict[str, McpToolBinding] = {}
@@ -185,6 +195,7 @@ async def generate_sse_reply(
         opt_cfg.response_cache
         and not tools
         and not seen_files
+        and not attached_images
         and model.temperature <= 0.4
     )
     cache_key = response_cache.build_key(model.id, convo_turns) if cache_eligible else ""
@@ -283,29 +294,22 @@ async def generate_sse_reply(
             else None
         )
 
+        last_round_called_tools = False
         for _round in range(3):
+            last_round_called_tools = False
             pending_calls: dict[int, dict[str, str]] = {}
             round_deltas: list[str] = []
-            prefix_buf: list[str] = []
-            buffering_prefix = bool(tools)
+            xml_filter = XmlToolStreamFilter() if tools else None
+            has_xml_calls = False
             async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=tools):
                 if isinstance(ev, ReasoningDeltaEvent):
                     yield format_sse("reasoning", {"content": ev.content})
                 elif isinstance(ev, DeltaEvent):
-                    if buffering_prefix:
-                        prefix_buf.append(ev.content)
-                        joined_prefix = "".join(prefix_buf)
-                        if might_be_tool_tag_prefix(joined_prefix):
-                            continue
-                        buffering_prefix = False
-                        round_deltas.append(joined_prefix)
-                        chunks.append(joined_prefix)
-                        yield format_sse("delta", {"content": joined_prefix})
-                        prefix_buf.clear()
-                    else:
-                        round_deltas.append(ev.content)
-                        chunks.append(ev.content)
-                        yield format_sse("delta", {"content": ev.content})
+                    safe_out = xml_filter.feed(ev.content) if xml_filter else ev.content
+                    if safe_out:
+                        round_deltas.append(safe_out)
+                        chunks.append(safe_out)
+                        yield format_sse("delta", {"content": safe_out})
                 elif isinstance(ev, ToolCallDeltaEvent):
                     entry = pending_calls.setdefault(
                         ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
@@ -334,62 +338,49 @@ async def generate_sse_reply(
                     if ev.completion_tokens is not None:
                         completion_tokens = ev.completion_tokens
 
-            if prefix_buf:
-                raw_buffered = "".join(prefix_buf)
-                parsed_calls, clean_text = parse_text_tool_calls(
-                    raw_buffered, valid_names=valid_tool_names
-                )
-                if parsed_calls:
-                    for idx, pc in enumerate(parsed_calls):
-                        pending_calls[idx] = {
-                            "id": f"xml_call_{idx}",
-                            "name": pc.name,
-                            "args": pc.arguments_json,
-                        }
-                        yield format_sse(
-                            "tool_call",
-                            {
-                                "index": idx,
+            if xml_filter is not None:
+                safe_tail, suppressed_xml = xml_filter.flush()
+                if safe_tail:
+                    round_deltas.append(safe_tail)
+                    chunks.append(safe_tail)
+                    yield format_sse("delta", {"content": safe_tail})
+                if suppressed_xml:
+                    parsed_calls, clean_text = parse_text_tool_calls(
+                        suppressed_xml, valid_names=valid_tool_names
+                    )
+                    if parsed_calls:
+                        has_xml_calls = True
+                        for idx, pc in enumerate(parsed_calls):
+                            pending_calls[idx] = {
                                 "id": f"xml_call_{idx}",
                                 "name": pc.name,
-                                "arguments_delta": pc.arguments_json,
-                            },
-                        )
-                    if clean_text:
-                        chunks.append(clean_text)
-                        yield format_sse("delta", {"content": clean_text})
-                else:
-                    round_deltas.append(raw_buffered)
-                    chunks.append(raw_buffered)
-                    yield format_sse("delta", {"content": raw_buffered})
-            elif not pending_calls and tools and round_deltas:
-                raw_round = "".join(round_deltas)
-                parsed_calls, clean_text = parse_text_tool_calls(
-                    raw_round, valid_names=valid_tool_names
-                )
-                if parsed_calls:
-                    for idx, pc in enumerate(parsed_calls):
-                        pending_calls[idx] = {
-                            "id": f"xml_call_{idx}",
-                            "name": pc.name,
-                            "args": pc.arguments_json,
-                        }
-                        yield format_sse(
-                            "tool_call",
-                            {
-                                "index": idx,
-                                "id": f"xml_call_{idx}",
-                                "name": pc.name,
-                                "arguments_delta": pc.arguments_json,
-                            },
-                        )
-                    chunks = [clean_text] if clean_text else []
-                    round_deltas.clear()
+                                "args": pc.arguments_json,
+                            }
+                            yield format_sse(
+                                "tool_call",
+                                {
+                                    "index": idx,
+                                    "id": f"xml_call_{idx}",
+                                    "name": pc.name,
+                                    "arguments_delta": pc.arguments_json,
+                                },
+                            )
+                        if clean_text:
+                            chunks.append(clean_text)
+                            yield format_sse("delta", {"content": clean_text})
+                    else:
+                        round_deltas.append(suppressed_xml)
+                        chunks.append(suppressed_xml)
+                        yield format_sse("delta", {"content": suppressed_xml})
 
-            if not pending_calls or round_deltas:
+            if not pending_calls or (round_deltas and not has_xml_calls):
                 break
+            if chunks:
+                chunks.append("\n\n")
+                yield format_sse("delta", {"content": "\n\n"})
             for idx in sorted(pending_calls):
                 used_tools = True
+                last_round_called_tools = True
                 call = pending_calls[idx]
                 out, tool_seen = await execute_tool(
                     db,
@@ -419,8 +410,8 @@ async def generate_sse_reply(
                     )
                 )
 
-        # Guarantee a final plain-text synthesis turn if all rounds were tool calls.
-        if used_tools and not chunks and not had_error:
+        # Guarantee a final plain-text synthesis turn if the last round ended on tool calls.
+        if last_round_called_tools and not had_error:
             convo_turns.append(
                 ChatTurn(
                     role="user",

@@ -12,7 +12,11 @@ from app.chat.budget import ChatTurn
 from app.chat.optimizer import response_cache
 from app.chat.provider import DeltaEvent, DoneEvent, StreamEvent
 from app.chat.service import get_chat_provider
-from app.chat.tool_parser import might_be_tool_tag_prefix, parse_text_tool_calls
+from app.chat.tool_parser import (
+    XmlToolStreamFilter,
+    might_be_tool_tag_prefix,
+    parse_text_tool_calls,
+)
 from app.db import get_db
 from app.main import create_app
 from app.models import ModelConfig
@@ -235,3 +239,91 @@ async def test_guaranteed_final_synthesis_after_max_tool_rounds(
         msgs = (await client.get(f"/conversations/{conv_id}/messages")).json()
         assert len(msgs) == 2
         assert "Ringkasan akhir" in msgs[1]["content"]
+
+
+def test_mid_stream_xml_tool_filter_never_leaks_tags() -> None:
+    flt = XmlToolStreamFilter()
+    full = (
+        "Saya akan melakukan audit sekarang.\n\n"
+        "<function=mcp__devsecops_sand__audit_web_target>\n"
+        "<parameter=target_url>\nhttps://conduplex.my.id\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    visible_parts: list[str] = []
+    for i in range(0, len(full), 5):
+        out = flt.feed(full[i : i + 5])
+        if out:
+            visible_parts.append(out)
+    tail, suppressed = flt.flush()
+    if tail:
+        visible_parts.append(tail)
+    visible = "".join(visible_parts)
+    assert "Saya akan melakukan audit sekarang." in visible
+    assert "<function=" not in visible
+    assert "</tool_call>" not in visible
+    calls, _ = parse_text_tool_calls(
+        suppressed, valid_names={"mcp__devsecops_sand__audit_web_target"}
+    )
+    assert len(calls) == 1
+    assert json.loads(calls[0].arguments_json) == {"target_url": "https://conduplex.my.id"}
+
+
+@pytest.mark.asyncio
+async def test_png_screenshot_upload_and_content_endpoint(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.config import get_settings
+
+    auth_limiter.reset()
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    get_settings.cache_clear()
+
+    app = create_app()
+
+    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
+        async with db_session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+
+    # Valid minimal 1x1 PNG bytes
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        s = await client.post(
+            "/auth/signup",
+            json={
+                "email": "img@example.com",
+                "password": "Password123!",
+                "display_name": "ImgUser",
+            },
+        )
+        csrf = s.json()["csrf_token"]
+
+        up = await client.post(
+            "/files",
+            files={"file": ("screenshot.png", tiny_png, "image/png")},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert up.status_code == 201
+        file_id = up.json()["id"]
+        assert up.json()["extension"] == "png"
+
+        img_resp = await client.get(f"/files/{file_id}/content")
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/png")
+        assert img_resp.content == tiny_png
+
+        # Spoofed non-PNG bytes renamed .png must be rejected
+        bad = await client.post(
+            "/files",
+            files={"file": ("fake.png", b"not a real png file", "image/png")},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert bad.status_code == 400

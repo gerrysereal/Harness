@@ -68,6 +68,15 @@ def _extract_error_detail(body: bytes) -> str:
     return raw[:220]
 
 
+def _serialize_message(turn: ChatTurn) -> dict[str, Any]:
+    if not turn.images:
+        return {"role": turn.role, "content": turn.content}
+    parts: list[dict[str, Any]] = [{"type": "text", "text": turn.content}]
+    for img_url in turn.images:
+        parts.append({"type": "image_url", "image_url": {"url": img_url}})
+    return {"role": turn.role, "content": parts}
+
+
 class OpenAICompatibleProvider:
     async def stream_chat(
         self,
@@ -81,9 +90,10 @@ class OpenAICompatibleProvider:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        has_images = any(m.images for m in messages)
         payload: dict[str, Any] = {
             "model": model.id,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": [_serialize_message(m) for m in messages],
             "max_tokens": model.max_output,
             "temperature": model.temperature,
             "top_p": 0.9,
@@ -98,6 +108,18 @@ class OpenAICompatibleProvider:
                 async with client.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         detail = _extract_error_detail(await resp.aread())
+                        low = detail.lower()
+                        if has_images and any(
+                            k in low for k in ("image", "vision", "multimodal", "unsupported")
+                        ):
+                            yield ErrorEvent(
+                                message=(
+                                    f"Model '{model.display_name}' tidak mendukung pembacaan "
+                                    "gambar (vision). Pilih model yang mendukung vision "
+                                    "(mis. qwen2.5vl, llama3.2-vision, gemma3, GPT-4o, Gemini)."
+                                )
+                            )
+                            return
                         suffix = f": {detail}" if detail else ""
                         yield ErrorEvent(
                             message=f"Model upstream error ({resp.status_code}){suffix}"
