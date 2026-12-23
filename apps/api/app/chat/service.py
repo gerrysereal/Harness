@@ -418,6 +418,34 @@ async def generate_sse_reply(
                         ),
                     )
                 )
+
+        # Guarantee a final plain-text synthesis turn if all rounds were tool calls.
+        if used_tools and not chunks and not had_error:
+            convo_turns.append(
+                ChatTurn(
+                    role="user",
+                    content=(
+                        "Semua data dari alat sudah dikumpulkan di atas. "
+                        "Sekarang tulis ringkasan jawaban lengkap untuk pengguna "
+                        "tanpa memanggil alat lagi."
+                    ),
+                )
+            )
+            async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=None):
+                if isinstance(ev, ReasoningDeltaEvent):
+                    yield format_sse("reasoning", {"content": ev.content})
+                elif isinstance(ev, DeltaEvent):
+                    chunks.append(ev.content)
+                    yield format_sse("delta", {"content": ev.content})
+                elif isinstance(ev, ErrorEvent):
+                    had_error = True
+                    yield format_sse("error", {"message": ev.message})
+                    return
+                elif isinstance(ev, DoneEvent):
+                    if ev.prompt_tokens is not None:
+                        prompt_tokens_final = ev.prompt_tokens
+                    if ev.completion_tokens is not None:
+                        completion_tokens = ev.completion_tokens
         finished_ok = True
     finally:
         ticket.release()

@@ -250,7 +250,8 @@ async def execute_mcp_tool(
     actor_role: str,
 ) -> str:
     api_key = decrypt_secret(binding.server.api_key_encrypted)
-    mcp_role = "admin" if actor_role == "admin" else "developer"
+    # Map non-admin Harness users to AgentWorkbench's sandbox-enabled 'qa' role.
+    mcp_role = "admin" if actor_role == "admin" else "qa"
     try:
         result = await _mcp_request(
             binding.server.base_url,

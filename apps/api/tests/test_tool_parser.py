@@ -151,3 +151,87 @@ async def test_xml_leaked_tool_call_executes_and_hides_raw_xml(
         msgs = (await client.get(f"/conversations/{conv_id}/messages")).json()
         assert len(msgs) == 2
         assert msgs[1]["content"] == "Hasil dari 12 * 12 adalah 144."
+
+
+class _AlwaysToolThenSummaryProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def stream_chat(
+        self,
+        model: ModelConfig,
+        messages: list[ChatTurn],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (model, messages)
+        self.calls += 1
+        if tools is not None:
+            # Keeps calling tools on all 3 rounds until tools=None forces final synthesis
+            yield DeltaEvent(
+                content="<function=calculator><parameter=expression>2+2</parameter></function>"
+            )
+            yield DoneEvent(prompt_tokens=20, completion_tokens=10)
+        else:
+            yield DeltaEvent(content="Ringkasan akhir: hasil perhitungan adalah 4.")
+            yield DoneEvent(prompt_tokens=40, completion_tokens=12)
+
+
+@pytest.mark.asyncio
+async def test_guaranteed_final_synthesis_after_max_tool_rounds(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    auth_limiter.reset()
+    user_chat_limiter.reset()
+    model_queue.reset()
+    response_cache.clear()
+
+    async with db_session_factory() as db:
+        db.add(
+            ModelConfig(
+                id="qwen3-coder:30b",
+                display_name="Qwen3 Coder 30B",
+                base_url="http://mock.local/v1",
+                context_limit=16384,
+                max_output=1024,
+                supports_tools=True,
+                enabled=True,
+            )
+        )
+        await update_tool_flags(db, calculator=True)
+        await db.commit()
+
+    spy = _AlwaysToolThenSummaryProvider()
+    app = create_app()
+
+    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
+        async with db_session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_chat_provider] = lambda: spy
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        s = await client.post(
+            "/auth/signup",
+            json={
+                "email": "multi@example.com",
+                "password": "Password123!",
+                "display_name": "MultiTool",
+            },
+        )
+        csrf = s.json()["csrf_token"]
+        conv = await client.post(
+            "/conversations", json={"title": "Audit"}, headers={"X-CSRF-Token": csrf}
+        )
+        conv_id = conv.json()["id"]
+
+        res = await client.post(
+            f"/conversations/{conv_id}/chat",
+            json={"content": "Audit lengkap", "model_id": "qwen3-coder:30b"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert res.status_code == 200
+        assert spy.calls == 4  # 3 tool rounds + 1 guaranteed tools=None synthesis
+        msgs = (await client.get(f"/conversations/{conv_id}/messages")).json()
+        assert len(msgs) == 2
+        assert "Ringkasan akhir" in msgs[1]["content"]
