@@ -47,7 +47,7 @@ async def stream_chat(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id)
+    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
     conv.model_id = model.id
     if conv.title in ("Percakapan baru", "New conversation"):
         conv.title = payload.content.strip().splitlines()[0][:80] or conv.title
@@ -81,7 +81,7 @@ async def regenerate_reply(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id)
+    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
     active = await load_active_messages(db, conv.id, auth.user.id)
     if not active:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No messages to retry")
@@ -108,7 +108,7 @@ async def edit_and_rerun(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id)
+    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
     active = await load_active_messages(db, conv.id, auth.user.id)
     target_idx = next(
         (i for i, m in enumerate(active) if m.id == msg_id and m.role == "user"),

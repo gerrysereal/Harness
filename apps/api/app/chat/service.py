@@ -5,7 +5,7 @@ import uuid
 from collections.abc import AsyncIterator
 
 from fastapi import HTTPException, status
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import record_usage
@@ -47,12 +47,25 @@ def get_chat_provider() -> ChatProvider:
 
 
 async def resolve_model(
-    db: AsyncSession, requested_id: str | None, fallback_id: str | None
+    db: AsyncSession,
+    requested_id: str | None,
+    fallback_id: str | None,
+    *,
+    user_id: uuid.UUID | None = None,
 ) -> ModelConfig:
+    owner_filter = (
+        or_(ModelConfig.owner_user_id.is_(None), ModelConfig.owner_user_id == user_id)
+        if user_id is not None
+        else ModelConfig.owner_user_id.is_(None)
+    )
     target_id = requested_id or fallback_id
     if target_id:
         model = await db.scalar(
-            select(ModelConfig).where(ModelConfig.id == target_id, ModelConfig.enabled.is_(True))
+            select(ModelConfig).where(
+                ModelConfig.id == target_id,
+                ModelConfig.enabled.is_(True),
+                owner_filter,
+            )
         )
         if model is None:
             raise HTTPException(
@@ -61,7 +74,7 @@ async def resolve_model(
         return model
     model = await db.scalar(
         select(ModelConfig)
-        .where(ModelConfig.enabled.is_(True))
+        .where(ModelConfig.enabled.is_(True), owner_filter)
         .order_by(ModelConfig.display_name.asc())
         .limit(1)
     )

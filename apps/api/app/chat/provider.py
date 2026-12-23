@@ -92,7 +92,7 @@ class OpenAICompatibleProvider:
 
         has_images = any(m.images for m in messages)
         payload: dict[str, Any] = {
-            "model": model.id,
+            "model": model.effective_upstream_id,
             "messages": [_serialize_message(m) for m in messages],
             "max_tokens": model.max_output,
             "temperature": model.temperature,

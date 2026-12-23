@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -12,14 +12,20 @@ router = APIRouter(prefix="/models", tags=["models"])
 
 @router.get("", response_model=list[ModelPublic])
 async def list_enabled_models(
-    _auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ) -> list[ModelPublic]:
     rows = (
         await db.scalars(
             select(ModelConfig)
-            .where(ModelConfig.enabled.is_(True))
-            .order_by(ModelConfig.display_name.asc())
+            .where(
+                ModelConfig.enabled.is_(True),
+                or_(
+                    ModelConfig.owner_user_id.is_(None),
+                    ModelConfig.owner_user_id == auth.user.id,
+                ),
+            )
+            .order_by(ModelConfig.provider_name.asc(), ModelConfig.display_name.asc())
         )
     ).all()
     return [ModelPublic.model_validate(m) for m in rows]

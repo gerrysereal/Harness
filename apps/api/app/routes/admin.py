@@ -12,6 +12,7 @@ from app.capacity.limits import (
 )
 from app.db import get_db
 from app.models import ModelConfig, UsageLog, User
+from app.routes.my_models import BatchAddUserModelsRequest, detect_model_group
 from app.schemas.admin import (
     AdminGuardSettingsOut,
     AdminGuardSettingsUpdate,
@@ -121,8 +122,71 @@ async def admin_list_models(
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AdminModelOut]:
-    rows = (await db.scalars(select(ModelConfig).order_by(ModelConfig.display_name.asc()))).all()
+    rows = (
+        await db.scalars(
+            select(ModelConfig)
+            .where(ModelConfig.owner_user_id.is_(None))
+            .order_by(ModelConfig.provider_name.asc(), ModelConfig.display_name.asc())
+        )
+    ).all()
     return [_to_admin_model(m) for m in rows]
+
+
+@router.post(
+    "/models/batch", response_model=list[AdminModelOut], status_code=status.HTTP_201_CREATED
+)
+async def admin_batch_create_models(
+    payload: BatchAddUserModelsRequest,
+    _admin: User = Depends(require_admin_csrf),
+    db: AsyncSession = Depends(get_db),
+) -> list[AdminModelOut]:
+    base_url = payload.base_url.strip().rstrip("/")
+    enc_key = encrypt_secret(payload.api_key.strip())
+    saved: list[ModelConfig] = []
+    for item in payload.models:
+        mid = item.id.strip()
+        grp = (
+            item.group_name.strip()
+            or payload.group_name.strip()
+            or detect_model_group(mid)
+        )[:120]
+        display = (item.display_name.strip() or mid)[:160]
+        existing = await db.scalar(
+            select(ModelConfig).where(
+                ModelConfig.id == mid, ModelConfig.owner_user_id.is_(None)
+            )
+        )
+        if existing is not None:
+            existing.base_url = base_url
+            if payload.api_key.strip():
+                existing.api_key_encrypted = enc_key
+            existing.display_name = display
+            existing.provider_name = grp
+            existing.context_limit = item.context_limit
+            existing.max_output = min(item.max_output, max(512, item.context_limit // 2))
+            existing.supports_tools = item.supports_tools
+            existing.enabled = True
+            saved.append(existing)
+        else:
+            row = ModelConfig(
+                id=mid,
+                display_name=display,
+                provider_name=grp,
+                base_url=base_url,
+                api_key_encrypted=enc_key,
+                context_limit=item.context_limit,
+                max_output=min(item.max_output, max(512, item.context_limit // 2)),
+                temperature=0.3,
+                supports_tools=item.supports_tools,
+                concurrency_limit=5,
+                enabled=True,
+            )
+            db.add(row)
+            saved.append(row)
+    await db.commit()
+    for row in saved:
+        await db.refresh(row)
+    return [_to_admin_model(r) for r in saved]
 
 
 @router.post("/models/discover", response_model=AdminModelDiscoverResponse)

@@ -314,6 +314,13 @@ export function WorkspaceShell() {
               >
                 {t.keysLink}
               </Link>
+              <Link
+                href="/my-models"
+                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                API Saya
+              </Link>
               {user.role === "admin" && (
                 <Link
                   href="/admin"

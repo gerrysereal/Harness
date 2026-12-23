@@ -47,11 +47,13 @@ export function AdminView() {
   const [usage, setUsage] = useState<AdminUsage | null>(null);
   const [mId, setMId] = useState("");
   const [mName, setMName] = useState("");
+  const [mGroup, setMGroup] = useState("");
   const [mUrl, setMUrl] = useState("http://127.0.0.1:11434/v1");
   const [mKey, setMKey] = useState("");
   const [mCtx, setMCtx] = useState(16384);
   const [mTools, setMTools] = useState(true);
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [selectedDiscovered, setSelectedDiscovered] = useState<Set<string>>(new Set());
   const [discovering, setDiscovering] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -102,6 +104,30 @@ export function AdminView() {
     };
   }, [loadAll]);
 
+  function guessGroup(modelId: string): string {
+    const tail = (modelId.toLowerCase().split("/").pop() ?? modelId.toLowerCase()).trim();
+    const map: Array<[string, string]> = [
+      ["deepseek", "Model DeepSeek"],
+      ["glm", "Model GLM"],
+      ["kimi", "Model Kimi"],
+      ["mimo", "Model Mimo"],
+      ["qwen", "Model Qwen"],
+      ["llama", "Model Llama"],
+      ["claude", "Model Claude"],
+      ["gemini", "Model Gemini"],
+      ["gemma", "Model Gemma"],
+      ["mistral", "Model Mistral"],
+      ["gpt", "Model OpenAI"],
+    ];
+    for (const [prefix, label] of map) {
+      if (tail === prefix || new RegExp(`^${prefix}(?:[-_:.\\d]|$)`).test(tail)) {
+        return label;
+      }
+    }
+    const first = tail.split(/[:_\-.]+/)[0] ?? "";
+    return first ? `Model ${first.charAt(0).toUpperCase()}${first.slice(1)}` : "Model Lainnya";
+  }
+
   async function onDiscover() {
     setDiscovering(true);
     setError(null);
@@ -112,10 +138,7 @@ export function AdminView() {
         body: JSON.stringify({ base_url: mUrl.trim(), api_key: mKey.trim() }),
       });
       setDiscovered(res.models);
-      if (res.models[0] && !mId) {
-        setMId(res.models[0]);
-        if (!mName) setMName(res.models[0]);
-      }
+      setSelectedDiscovered(new Set());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Discover failed");
     } finally {
@@ -123,26 +146,68 @@ export function AdminView() {
     }
   }
 
+  function toggleDiscovered(id: string) {
+    setSelectedDiscovered((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleDiscoveredGroup(ids: string[]) {
+    const allIn = ids.every((id) => selectedDiscovered.has(id));
+    setSelectedDiscovered((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (allIn) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }
+
   async function onAddModel(e: FormEvent) {
     e.preventDefault();
     setError(null);
     try {
-      await apiFetch<AdminModel>("/admin/models", {
-        method: "POST",
-        csrfToken: csrf,
-        body: JSON.stringify({
-          id: mId.trim(),
-          display_name: mName.trim(),
-          base_url: mUrl.trim(),
-          api_key: mKey.trim(),
-          context_limit: mCtx,
-          supports_tools: mTools,
-        }),
-      });
+      const batchIds = Array.from(selectedDiscovered);
+      if (batchIds.length > 0) {
+        await apiFetch<AdminModel[]>("/admin/models/batch", {
+          method: "POST",
+          csrfToken: csrf,
+          body: JSON.stringify({
+            base_url: mUrl.trim(),
+            api_key: mKey.trim(),
+            group_name: mGroup.trim(),
+            models: batchIds.map((id) => ({
+              id,
+              display_name: id,
+              group_name: mGroup.trim() || guessGroup(id),
+              context_limit: mCtx,
+              max_output: Math.min(4096, Math.max(1024, Math.floor(mCtx / 4))),
+              supports_tools: mTools,
+            })),
+          }),
+        });
+      } else {
+        await apiFetch<AdminModel>("/admin/models", {
+          method: "POST",
+          csrfToken: csrf,
+          body: JSON.stringify({
+            id: mId.trim(),
+            display_name: mName.trim() || mId.trim(),
+            base_url: mUrl.trim(),
+            api_key: mKey.trim(),
+            context_limit: mCtx,
+            supports_tools: mTools,
+          }),
+        });
+      }
       setMId("");
       setMName("");
-      setMKey("");
-      setDiscovered([]);
+      setMGroup("");
+      setSelectedDiscovered(new Set());
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save model");
@@ -317,43 +382,93 @@ export function AdminView() {
             </div>
 
             {discovered.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 sm:col-span-2">
-                {discovered.map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      setMId(id);
-                      if (!mName) setMName(id);
-                    }}
-                    className="rounded-full border px-2.5 py-1 font-mono text-[11px] transition hover:border-[var(--accent)]"
-                    style={{
-                      background: mId === id ? "var(--accent-soft)" : "var(--surface-muted)",
-                      borderColor: mId === id ? "var(--accent)" : "var(--border)",
-                    }}
-                  >
-                    {id}
-                  </button>
-                ))}
+              <div className="space-y-2.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span style={{ color: "var(--ink-muted)" }}>
+                    Pilih satu atau beberapa model sekaligus ({selectedDiscovered.size} dipilih):
+                  </span>
+                  <input
+                    value={mGroup}
+                    onChange={(e) => setMGroup(e.target.value)}
+                    placeholder="Nama grup kustom (opsional, mis. Model DeepSeek)"
+                    className="w-72 rounded-xl border px-3 py-1.5 outline-none focus:border-[var(--accent)]"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                  />
+                </div>
+                {Object.entries(
+                  discovered.reduce<Record<string, string[]>>((acc, id) => {
+                    const grp = guessGroup(id);
+                    (acc[grp] ??= []).push(id);
+                    return acc;
+                  }, {}),
+                ).map(([grp, ids]) => {
+                  const allIn = ids.every((id) => selectedDiscovered.has(id));
+                  return (
+                    <div
+                      key={grp}
+                      className="space-y-1.5 rounded-xl border p-2.5"
+                      style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold">
+                          {grp} <span className="font-normal" style={{ color: "var(--ink-muted)" }}>({ids.length})</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => toggleDiscoveredGroup(ids)}
+                          className="text-[11px] font-medium hover:underline"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {allIn ? "Batal pilih grup" : "Pilih semua grup"}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {ids.map((id) => {
+                          const active = selectedDiscovered.has(id);
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => toggleDiscovered(id)}
+                              className="rounded-full border px-2.5 py-1 font-mono text-[11px] transition hover:border-[var(--accent)]"
+                              style={{
+                                background: active ? "var(--accent-soft)" : "var(--surface)",
+                                borderColor: active ? "var(--accent)" : "var(--border)",
+                                color: active ? "var(--accent)" : "var(--ink)",
+                              }}
+                            >
+                              {active ? "✓ " : ""}
+                              {id}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
-            <input
-              required
-              value={mId}
-              onChange={(e) => setMId(e.target.value)}
-              placeholder="Model ID exact (e.g. qwen3-coder:30b)"
-              className="rounded-xl border px-3 py-2 font-mono outline-none focus:border-[var(--accent)]"
-              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
-            />
-            <input
-              required
-              value={mName}
-              onChange={(e) => setMName(e.target.value)}
-              placeholder="Display name (e.g. Qwen3 Coder 30B)"
-              className="rounded-xl border px-3 py-2 outline-none focus:border-[var(--accent)]"
-              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
-            />
+            {selectedDiscovered.size === 0 && (
+              <>
+                <input
+                  required
+                  value={mId}
+                  onChange={(e) => setMId(e.target.value)}
+                  placeholder="Model ID exact (e.g. qwen3-coder:30b)"
+                  className="rounded-xl border px-3 py-2 font-mono outline-none focus:border-[var(--accent)]"
+                  style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                />
+                <input
+                  required
+                  value={mName}
+                  onChange={(e) => setMName(e.target.value)}
+                  placeholder="Display name (e.g. Qwen3 Coder 30B)"
+                  className="rounded-xl border px-3 py-2 outline-none focus:border-[var(--accent)]"
+                  style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                />
+              </>
+            )}
             <div className="flex items-center gap-3 sm:col-span-2">
               <label className="flex items-center gap-2">
                 <span style={{ color: "var(--ink-muted)" }}>Context</span>
@@ -379,7 +494,9 @@ export function AdminView() {
                 className="ml-auto rounded-xl px-5 py-2 font-semibold transition hover:opacity-90"
                 style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
               >
-                {t.addModel}
+                {selectedDiscovered.size > 0
+                  ? `Tambah ${selectedDiscovered.size} Model Terpilih`
+                  : t.addModel}
               </button>
             </div>
           </form>

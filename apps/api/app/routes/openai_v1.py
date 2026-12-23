@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import enforce_user_capacity, record_usage
@@ -29,13 +29,19 @@ router = APIRouter(prefix="/v1", tags=["openai-v1"])
 
 @router.get("/models")
 async def v1_list_models(
-    _user: User = Depends(get_api_key_user),
+    user: User = Depends(get_api_key_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     rows = (
         await db.scalars(
             select(ModelConfig)
-            .where(ModelConfig.enabled.is_(True))
+            .where(
+                ModelConfig.enabled.is_(True),
+                or_(
+                    ModelConfig.owner_user_id.is_(None),
+                    ModelConfig.owner_user_id == user.id,
+                ),
+            )
             .order_by(ModelConfig.display_name.asc())
         )
     ).all()
@@ -98,7 +104,7 @@ async def v1_chat_completions(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
     await enforce_user_capacity(db, user)
-    model = await resolve_model(db, payload.model, None)
+    model = await resolve_model(db, payload.model, None, user_id=user.id)
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
     raw_turns, prompt_est, tokens_saved = _build_turns(

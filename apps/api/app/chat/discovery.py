@@ -204,17 +204,26 @@ async def sync_provider_models(
         await db.commit()
         return SyncResult(synced=0, added=0, updated=0, disabled=0, error=provider.last_error)
 
+    from app.routes.my_models import detect_model_group
+
     v1_url = normalize_v1_base(provider.base_url)
     existing_rows = (
         await db.scalars(select(ModelConfig).where(ModelConfig.provider_id == provider.id))
     ).all()
     existing_by_id = {m.id: m for m in existing_rows}
     found_ids: set[str] = set()
+    distinct_groups = {detect_model_group(dm.id) for dm in discovered}
+    use_subgroups = len(distinct_groups) > 1
     added = 0
     updated = 0
 
     for dm in discovered:
         found_ids.add(dm.id)
+        group_label = (
+            f"{provider.name} · {detect_model_group(dm.id)}"
+            if use_subgroups
+            else provider.name
+        )[:120]
         row = existing_by_id.get(dm.id) or await db.get(ModelConfig, dm.id)
         if row is None:
             db.add(
@@ -224,7 +233,7 @@ async def sync_provider_models(
                     base_url=v1_url,
                     api_key_encrypted=provider.api_key_encrypted,
                     provider_id=provider.id,
-                    provider_name=provider.name,
+                    provider_name=group_label,
                     context_limit=dm.context_limit,
                     max_output=dm.max_output,
                     temperature=0.3,
@@ -238,7 +247,7 @@ async def sync_provider_models(
             row.base_url = v1_url
             row.api_key_encrypted = provider.api_key_encrypted
             row.provider_id = provider.id
-            row.provider_name = provider.name
+            row.provider_name = group_label
             row.context_limit = dm.context_limit
             row.supports_tools = dm.supports_tools
             updated += 1
