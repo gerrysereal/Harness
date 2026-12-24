@@ -32,6 +32,7 @@ from app.chat.router import (
     build_fallback_chain,
     classify_prompt_tier,
     get_router_settings,
+    model_health,
     pick_routed_model,
 )
 from app.chat.sse import format_sse
@@ -198,6 +199,7 @@ async def generate_sse_reply(
     settings = get_settings()
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
+    router_cfg = await get_router_settings(db)
     blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
     active_msgs = await load_active_messages(db, conv.id, user_id)
     guard_findings: list[GuardFinding] = []
@@ -496,14 +498,40 @@ async def generate_sse_reply(
     db.expunge_all()
     await db.rollback()
 
-    ticket = model_queue.enqueue(model.id, model.concurrency_limit)
+    # Busy-queue auto-spillover: if primary model is busy (would queue) and a healthy idle
+    # fallback exists, switch immediately so users don't get stuck behind another user's turn.
+    fallback_reason: str | None = None
+    if (
+        router_cfg.queue_spillover
+        and len(attempt_models) > 1
+        and model_queue.is_busy(active_model.id, active_model.concurrency_limit)
+    ):
+        idle_backup = next(
+            (
+                cand
+                for cand in attempt_models[1:]
+                if model_health.is_healthy(cand.id)
+                and not model_queue.is_busy(cand.id, cand.concurrency_limit)
+            ),
+            None,
+        )
+        if idle_backup is not None:
+            fallback_from = active_model.id
+            fallback_reason = "antrean penuh"
+            active_model = idle_backup
+            attempt_models = [
+                idle_backup,
+                *[m for m in attempt_models if m.id != idle_backup.id],
+            ]
+
+    ticket = model_queue.enqueue(active_model.id, active_model.concurrency_limit)
     try:
         async for pos in ticket.wait_positions():
-            yield format_sse("queued", {"position": pos, "model_id": model.id})
+            yield format_sse("queued", {"position": pos, "model_id": active_model.id})
         yield format_sse(
             "meta",
             {
-                "model_id": model.id,
+                "model_id": active_model.id,
                 "prompt_tokens": budget.prompt_tokens,
                 "budget_tokens": budget.budget_tokens,
                 "dropped_turns": budget.dropped_turns,
@@ -513,6 +541,8 @@ async def generate_sse_reply(
                 "tokens_saved": tokens_saved,
                 "routed_tier": route_decision.tier if route_decision else None,
                 "routed_reason": route_decision.reason if route_decision else None,
+                "fallback_from": fallback_from,
+                "fallback_reason": fallback_reason,
             },
         )
         if seen_files:
@@ -640,7 +670,11 @@ async def generate_sse_reply(
                         "(timeout atau respons kosong dari upstream)."
                     )
                 if stream_failed_msg is None:
+                    model_health.record_success(
+                        active_model.id, int((time.monotonic() - started) * 1000)
+                    )
                     break
+                model_health.record_failure(active_model.id, stream_failed_msg)
                 # Only retry next fallback if nothing has been emitted yet
                 if chunks or pending_calls:
                     break

@@ -24,7 +24,13 @@ from app.chat.provider import (
     StreamEvent,
     _parse_chunk,
 )
-from app.chat.router import RouterSettings, classify_prompt_tier, pick_routed_model
+from app.chat.router import (
+    RouterSettings,
+    build_fallback_chain,
+    classify_prompt_tier,
+    model_health,
+    pick_routed_model,
+)
 from app.chat.service import get_chat_provider
 from app.config import get_settings
 from app.db import get_db
@@ -408,3 +414,124 @@ def test_provider_parses_in_stream_errors_and_non_sse_json() -> None:
     assert any(
         isinstance(e, DeltaEvent) and "JSON biasa" in e.content for e in non_sse_evs
     )
+
+
+def test_auto_fallback_chain_prefers_healthy_cross_host_backups() -> None:
+    model_health.reset()
+    primary = ModelConfig(
+        id="qwen3-coder:30b",
+        display_name="Qwen3",
+        base_url="https://ai.local.my.id/v1",
+        concurrency_limit=1,
+        enabled=True,
+    )
+    broken = ModelConfig(
+        id="deepseek-broken",
+        display_name="DeepSeek Broken",
+        base_url="https://buatsimpel.id/v1",
+        concurrency_limit=2,
+        enabled=True,
+    )
+    healthy = ModelConfig(
+        id="glm-5.2",
+        display_name="GLM 5.2",
+        base_url="https://buatsimpel.id/v1",
+        concurrency_limit=4,
+        enabled=True,
+    )
+    model_health.record_failure("deepseek-broken", "timeout")
+    model_health.record_success("glm-5.2", 800)
+
+    chain = build_fallback_chain(
+        primary,
+        [primary, broken, healthy],
+        RouterSettings(auto_fallback=True),
+    )
+    assert [m.id for m in chain] == ["qwen3-coder:30b", "glm-5.2"]
+    model_health.reset()
+
+
+@pytest.mark.asyncio
+async def test_busy_queue_auto_spillover_to_idle_stable_model(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth_limiter.reset()
+    user_chat_limiter.reset()
+    model_queue.reset()
+    response_cache.clear()
+    semantic_cache.clear()
+    model_health.reset()
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_EMAIL", "admin@example.com")
+    get_settings.cache_clear()
+
+    async with db_session_factory() as db_session:
+        db_session.add_all(
+            [
+                ModelConfig(
+                    id="qwen3-coder:30b",
+                    display_name="Qwen3 Coder",
+                    base_url="https://ai.local.my.id/v1",
+                    context_limit=16384,
+                    max_output=2048,
+                    concurrency_limit=1,
+                    enabled=True,
+                ),
+                ModelConfig(
+                    id="glm-5.2",
+                    display_name="GLM 5.2",
+                    base_url="https://buatsimpel.id/v1",
+                    context_limit=16384,
+                    max_output=2048,
+                    concurrency_limit=4,
+                    enabled=True,
+                ),
+            ]
+        )
+        await db_session.commit()
+
+    spy = _RoutingSpyProvider()
+    app = create_app()
+
+    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
+        async with db_session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_chat_provider] = lambda: spy
+
+    # Hold the only slot on qwen3-coder:30b so it is busy
+    busy_ticket = model_queue.enqueue("qwen3-coder:30b", 1)
+    assert busy_ticket.granted is True
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            su = await client.post(
+                "/auth/signup",
+                json={
+                    "email": "admin@example.com",
+                    "password": "StrongPassword123!",
+                    "display_name": "Admin",
+                },
+            )
+            csrf = su.json()["csrf_token"]
+            conv = await client.post(
+                "/conversations",
+                json={"title": "Spillover"},
+                headers={"X-CSRF-Token": csrf},
+            )
+            res = await client.post(
+                f"/conversations/{conv.json()['id']}/chat",
+                json={
+                    "content": "Buatkan controller CRUD CodeIgniter 4",
+                    "model_id": "qwen3-coder:30b",
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert res.status_code == 200
+            assert '"fallback_from": "qwen3-coder:30b"' in res.text
+            assert '"fallback_reason": "antrean penuh"' in res.text
+            assert "Reply from glm-5.2" in res.text
+            assert spy.calls == ["glm-5.2"]
+    finally:
+        busy_ticket.release()
+        model_health.reset()

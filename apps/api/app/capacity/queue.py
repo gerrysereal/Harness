@@ -95,6 +95,13 @@ class ModelQueueManager:
         for waiter in bucket.waiters:
             waiter._notify()
 
+    def is_busy(self, model_id: str, concurrency_limit: int) -> bool:
+        limit = max(1, concurrency_limit)
+        bucket = self._buckets.get(model_id)
+        if bucket is None:
+            return False
+        return bucket.active >= limit or bool(bucket.waiters)
+
     def reset(self) -> None:
         self._buckets.clear()
 

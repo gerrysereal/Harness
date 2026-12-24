@@ -290,6 +290,17 @@ export function AdminView() {
     await loadAll();
   }
 
+  async function onPatchModelConcurrency(m: AdminModel, val: number) {
+    const clean = Math.max(1, Math.min(100, Math.round(val)));
+    if (Number.isNaN(val) || clean === m.concurrency_limit) return;
+    await apiFetch<AdminModel>(`/admin/models/${encodeURIComponent(m.id)}`, {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ concurrency_limit: clean }),
+    });
+    await loadAll();
+  }
+
   async function onPatchUserCostLimit(u: AdminUser, val: number) {
     if (Number.isNaN(val) || val < 0 || val === (u.daily_cost_limit_usd ?? 0)) return;
     await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
@@ -604,6 +615,19 @@ export function AdminView() {
                     {m.supports_tools ? " · tools" : ""}
                   </p>
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    <label className="inline-flex items-center gap-1" title="Jumlah request paralel bersamaan sebelum masuk antrean">
+                      <span>conc</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        max="100"
+                        defaultValue={m.concurrency_limit}
+                        onBlur={(e) => void onPatchModelConcurrency(m, Number(e.target.value))}
+                        className="w-14 rounded border px-1.5 py-0.5 font-mono"
+                        style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                      />
+                    </label>
                     <label className="inline-flex items-center gap-1">
                       <span>$/1M in</span>
                       <input

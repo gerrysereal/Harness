@@ -149,12 +149,25 @@ export interface AdminOptimizerSettings {
   };
 }
 
+export interface ModelHealthItem {
+  model_id: string;
+  status: "healthy" | "degraded";
+  cooldown_remaining_sec: number;
+  successes: number;
+  failures: number;
+  avg_latency_ms: number;
+  last_error: string;
+}
+
 export interface AdminRouterSettings {
   fast_model: string;
   code_model: string;
   reasoning_model: string;
   vision_model: string;
   fallback_models: string[];
+  auto_fallback?: boolean;
+  queue_spillover?: boolean;
+  health?: ModelHealthItem[];
 }
 
 export interface EvalCaseItem {

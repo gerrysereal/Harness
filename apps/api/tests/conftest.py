@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.capacity.limits import user_chat_limiter
 from app.capacity.queue import model_queue
 from app.chat.optimizer import response_cache, semantic_cache, tool_result_cache
+from app.chat.router import model_health
 from app.db import Base, get_db
 from app.main import create_app
 from app.security.guard import guard_cooldown
@@ -42,6 +43,7 @@ async def client(
     response_cache.clear()
     semantic_cache.clear()
     tool_result_cache.clear()
+    model_health.reset()
     guard_cooldown.reset()
     test_app = create_app()
 

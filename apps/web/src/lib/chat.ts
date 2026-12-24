@@ -33,6 +33,7 @@ export interface ChatMeta {
   routed_tier?: string | null;
   routed_reason?: string | null;
   fallback_from?: string | null;
+  fallback_reason?: string | null;
   cached_tokens?: number;
   cost_usd?: number;
 }

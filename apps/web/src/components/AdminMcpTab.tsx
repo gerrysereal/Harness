@@ -204,6 +204,70 @@ export function AdminMcpTab({
             Simpan Fallback
           </button>
         </div>
+
+        <div
+          className="flex items-center justify-between border-t pt-3"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <span className="font-medium">
+            Auto-Fallback Model Stabil (otomatis pilih backup sehat jika error/timeout meski chain kosong)
+          </span>
+          <button
+            type="button"
+            onClick={() => void onUpdateRouter({ auto_fallback: !(routerCfg.auto_fallback ?? true) })}
+            className="rounded-lg border px-3 py-1 font-medium"
+            style={{
+              borderColor: "var(--border)",
+              color: (routerCfg.auto_fallback ?? true) ? "var(--ok)" : "var(--ink-muted)",
+            }}
+          >
+            {(routerCfg.auto_fallback ?? true) ? "ON" : "OFF"}
+          </button>
+        </div>
+
+        <div
+          className="flex items-center justify-between border-t pt-3"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <span className="font-medium">
+            Auto-Pindah Saat Antrean Penuh (langsung alihkan ke model stabil idle jika antre)
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              void onUpdateRouter({ queue_spillover: !(routerCfg.queue_spillover ?? true) })
+            }
+            className="rounded-lg border px-3 py-1 font-medium"
+            style={{
+              borderColor: "var(--border)",
+              color: (routerCfg.queue_spillover ?? true) ? "var(--ok)" : "var(--ink-muted)",
+            }}
+          >
+            {(routerCfg.queue_spillover ?? true) ? "ON" : "OFF"}
+          </button>
+        </div>
+
+        {(routerCfg.health?.length ?? 0) > 0 && (
+          <div className="space-y-1.5 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+            <span className="block font-medium">Status Stabilitas Model (Runtime)</span>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+              {routerCfg.health?.map((h) => (
+                <span
+                  key={h.model_id}
+                  className="rounded-full border px-2.5 py-0.5"
+                  style={{
+                    background: "var(--bg)",
+                    borderColor: h.status === "healthy" ? "var(--border)" : "var(--danger)",
+                    color: h.status === "healthy" ? "var(--ok)" : "var(--danger)",
+                  }}
+                  title={h.last_error || `${h.successes} sukses · ${h.failures} gagal`}
+                >
+                  {h.model_id}: {h.status === "healthy" ? `stabil (${h.avg_latency_ms}ms)` : `cooldown ${h.cooldown_remaining_sec}s`}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       <section

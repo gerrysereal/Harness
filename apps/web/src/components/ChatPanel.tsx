@@ -385,9 +385,9 @@ export function ChatPanel({
                   borderColor: "var(--border)",
                   color: "var(--ink-muted)",
                 }}
-                title={`Fallback otomatis dari ${meta.fallback_from}`}
+                title={`Fallback otomatis dari ${meta.fallback_from}${meta.fallback_reason ? ` (${meta.fallback_reason})` : ""}`}
               >
-                Fallback → {meta.model_id}
+                {meta.fallback_reason ? `Auto-pindah (${meta.fallback_reason})` : "Fallback"} → {meta.model_id}
               </span>
             )}
             {meta.cache_hit && (

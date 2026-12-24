@@ -50,6 +50,8 @@ class RouterSettingsUpdate(BaseModel):
     reasoning_model: str | None = Field(default=None, max_length=120)
     vision_model: str | None = Field(default=None, max_length=120)
     fallback_models: list[str] | None = None
+    auto_fallback: bool | None = None
+    queue_spillover: bool | None = None
 
 
 def _serialize_mcp(srv: McpServer) -> dict[str, Any]:
@@ -227,5 +229,7 @@ async def patch_router_config(
         reasoning_model=payload.reasoning_model,
         vision_model=payload.vision_model,
         fallback_models=payload.fallback_models,
+        auto_fallback=payload.auto_fallback,
+        queue_spillover=payload.queue_spillover,
     )
     return cfg.to_dict()
