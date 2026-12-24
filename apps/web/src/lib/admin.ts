@@ -157,6 +157,60 @@ export interface AdminRouterSettings {
   fallback_models: string[];
 }
 
+export interface EvalCaseItem {
+  id: string;
+  prompt: string;
+  expected_keywords: string[];
+  forbidden_keywords: string[];
+  max_tokens: number;
+}
+
+export interface EvalSuiteItem {
+  id: string;
+  name: string;
+  description: string;
+  cases: EvalCaseItem[];
+  created_at: string;
+}
+
+export interface EvalModelSummary {
+  model_id: string;
+  cases: number;
+  avg_score: number;
+  pass_rate: number;
+  avg_latency_ms: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface EvalCaseResult {
+  case_id: string;
+  model_id: string;
+  score: number;
+  passed: boolean;
+  error: string | null;
+  latency_ms: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  guard_clean: boolean;
+  matched_keywords: string[];
+  missed_keywords: string[];
+  forbidden_hits: string[];
+  preview: string;
+}
+
+export interface EvalRunItem {
+  id: string;
+  suite_id: string;
+  suite_name: string;
+  model_ids: string[];
+  status: string;
+  summary: EvalModelSummary[];
+  results: EvalCaseResult[];
+  created_at: string;
+}
+
 export function maskKeyPrefix(prefix: string): string {
   return `${prefix}••••••••`;
 }

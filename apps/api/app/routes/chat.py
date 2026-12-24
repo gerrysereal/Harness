@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import enforce_user_capacity
 from app.chat.budget import count_tokens
+from app.chat.orchestrator import generate_agent_sse_reply
 from app.chat.provider import ChatProvider
 from app.chat.service import (
     generate_sse_reply,
@@ -92,17 +93,30 @@ async def stream_chat(
     db.add(user_msg)
     await db.commit()
 
-    raw_stream = generate_sse_reply(
-        db,
-        conv,
-        auth.user.id,
-        model,
-        provider,
-        user_role=auth.user.role,
-        effort=payload.effort,
-        route_decision=route_dec,
-        fallback_models=fb_chain,
-        kb_collection_ids=payload.kb_collection_ids,
+    raw_stream = (
+        generate_agent_sse_reply(
+            db,
+            conv,
+            auth.user.id,
+            model,
+            provider,
+            effort=payload.effort,
+            route_decision=route_dec,
+            kb_collection_ids=payload.kb_collection_ids,
+        )
+        if payload.agent_mode
+        else generate_sse_reply(
+            db,
+            conv,
+            auth.user.id,
+            model,
+            provider,
+            user_role=auth.user.role,
+            effort=payload.effort,
+            route_decision=route_dec,
+            fallback_models=fb_chain,
+            kb_collection_ids=payload.kb_collection_ids,
+        )
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -200,17 +214,30 @@ async def edit_and_rerun(
     db.add(edited)
     await db.commit()
 
-    raw_stream = generate_sse_reply(
-        db,
-        conv,
-        auth.user.id,
-        model,
-        provider,
-        user_role=auth.user.role,
-        effort=payload.effort,
-        route_decision=route_dec,
-        fallback_models=fb_chain,
-        kb_collection_ids=payload.kb_collection_ids,
+    raw_stream = (
+        generate_agent_sse_reply(
+            db,
+            conv,
+            auth.user.id,
+            model,
+            provider,
+            effort=payload.effort,
+            route_decision=route_dec,
+            kb_collection_ids=payload.kb_collection_ids,
+        )
+        if payload.agent_mode
+        else generate_sse_reply(
+            db,
+            conv,
+            auth.user.id,
+            model,
+            provider,
+            user_role=auth.user.role,
+            effort=payload.effort,
+            route_decision=route_dec,
+            fallback_models=fb_chain,
+            kb_collection_ids=payload.kb_collection_ids,
+        )
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)

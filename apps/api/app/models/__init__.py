@@ -1,5 +1,6 @@
 from app.models.api_key import ApiKey
 from app.models.conversation import Conversation, Message
+from app.models.eval_qa import EvalRun, EvalSuite
 from app.models.file import ConversationFile, FileChunk, UploadedFile
 from app.models.guard_incident import GuardIncident
 from app.models.knowledge_base import KbChunk, KbCollection, KbDocument
@@ -15,6 +16,8 @@ __all__ = [
     "AppSetting",
     "Conversation",
     "ConversationFile",
+    "EvalRun",
+    "EvalSuite",
     "FileChunk",
     "GuardIncident",
     "KbChunk",

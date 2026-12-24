@@ -14,6 +14,7 @@ from app.config import get_settings
 from app.db import get_session_factory
 from app.models import ModelProvider
 from app.routes.admin import router as admin_router
+from app.routes.admin_evals import router as admin_evals_router
 from app.routes.admin_mcp import router as admin_mcp_router
 from app.routes.admin_providers import router as admin_providers_router
 from app.routes.api_keys import router as api_keys_router
@@ -150,6 +151,7 @@ def create_app() -> FastAPI:
     app.include_router(usage_router)
     app.include_router(api_keys_router)
     app.include_router(admin_router)
+    app.include_router(admin_evals_router)
     app.include_router(admin_mcp_router)
     app.include_router(admin_providers_router)
     app.include_router(openai_v1_router)

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 
+import { AdminEvalsTab } from "@/components/AdminEvalsTab";
 import { AdminMcpTab } from "@/components/AdminMcpTab";
 import { AdminProvidersTab } from "@/components/AdminProvidersTab";
 import { HarnessMark, IconTrash } from "@/components/Icons";
@@ -16,6 +17,8 @@ import {
   AdminToolFlags,
   AdminUsage,
   AdminUser,
+  EvalRunItem,
+  EvalSuiteItem,
   GuardIncidentSummary,
 } from "@/lib/admin";
 import { AuthResponse, apiFetch } from "@/lib/api";
@@ -24,11 +27,15 @@ import { applyTheme, readInitialTheme } from "@/lib/theme";
 import { formatUsd } from "@/lib/usage";
 
 export function AdminView() {
-  const [tab, setTab] = useState<"providers" | "models" | "mcp" | "users" | "tools" | "usage">("providers");
+  const [tab, setTab] = useState<
+    "providers" | "models" | "mcp" | "evals" | "users" | "tools" | "usage"
+  >("providers");
   const [csrf, setCsrf] = useState("");
   const [locale, setLocale] = useState<Locale>("id");
   const [providers, setProviders] = useState<AdminProvider[]>([]);
   const [mcpServers, setMcpServers] = useState<AdminMcpServer[]>([]);
+  const [evalSuites, setEvalSuites] = useState<EvalSuiteItem[]>([]);
+  const [evalRuns, setEvalRuns] = useState<EvalRunItem[]>([]);
   const [optimizer, setOptimizer] = useState<AdminOptimizerSettings>({
     compress_context: true,
     response_cache: true,
@@ -93,7 +100,7 @@ export function AdminView() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [p, u, m, g, tf, gs, inc, mc, opt, rt] = await Promise.all([
+    const [p, u, m, g, tf, gs, inc, mc, opt, rt, es, er] = await Promise.all([
       apiFetch<AdminProvider[]>("/admin/providers"),
       apiFetch<AdminUser[]>("/admin/users"),
       apiFetch<AdminModel[]>("/admin/models"),
@@ -104,6 +111,8 @@ export function AdminView() {
       apiFetch<AdminMcpServer[]>("/admin/mcp-servers"),
       apiFetch<AdminOptimizerSettings>("/admin/optimizer"),
       apiFetch<AdminRouterSettings>("/admin/router"),
+      apiFetch<EvalSuiteItem[]>("/admin/evals/suites"),
+      apiFetch<EvalRunItem[]>("/admin/evals/runs"),
     ]);
     setProviders(p);
     setUsers(u);
@@ -116,6 +125,8 @@ export function AdminView() {
     setMcpServers(mc);
     setOptimizer(opt);
     setRouterCfg(rt);
+    setEvalSuites(es);
+    setEvalRuns(er);
   }, []);
 
   useEffect(() => {
@@ -353,7 +364,7 @@ export function AdminView() {
       )}
 
       <div className="flex flex-wrap gap-2 text-xs">
-        {(["providers", "models", "mcp", "users", "tools", "usage"] as const).map((key) => (
+        {(["providers", "models", "mcp", "evals", "users", "tools", "usage"] as const).map((key) => (
           <button
             key={key}
             type="button"
@@ -371,11 +382,13 @@ export function AdminView() {
                 ? t.modelsTab
                 : key === "mcp"
                   ? "MCP & Cache"
-                  : key === "users"
-                    ? t.usersTab
-                    : key === "tools"
-                      ? t.toolsTab
-                      : t.usageTab}
+                  : key === "evals"
+                    ? "Eval & QA"
+                    : key === "users"
+                      ? t.usersTab
+                      : key === "tools"
+                        ? t.toolsTab
+                        : t.usageTab}
           </button>
         ))}
       </div>
@@ -397,6 +410,17 @@ export function AdminView() {
           optimizer={optimizer}
           routerCfg={routerCfg}
           models={models}
+          onChanged={loadAll}
+          onError={setError}
+        />
+      )}
+
+      {tab === "evals" && (
+        <AdminEvalsTab
+          csrf={csrf}
+          models={models}
+          suites={evalSuites}
+          runs={evalRuns}
           onChanged={loadAll}
           onError={setError}
         />

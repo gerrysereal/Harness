@@ -58,6 +58,10 @@ export function ChatPanel({
   const [seenFiles, setSeenFiles] = useState<SeenFileRecord[]>([]);
   const [ragSources, setRagSources] = useState<KbSearchHit[]>([]);
   const [selectedKb, setSelectedKb] = useState<string>("");
+  const [agentMode, setAgentMode] = useState<boolean>(false);
+  const [agentSteps, setAgentSteps] = useState<
+    Array<{ step: string; title: string; status: string; latency_ms?: number }>
+  >([]);
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [usedTools, setUsedTools] = useState<Array<{ server: string; tool: string }>>([]);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
@@ -89,6 +93,7 @@ export function ChatPanel({
     setMeta(null);
     setSeenFiles([]);
     setRagSources([]);
+    setAgentSteps([]);
     setUsedTools([]);
     setGuardNotice(null);
     setReasoningText("");
@@ -130,6 +135,7 @@ export function ChatPanel({
     setUsedTools([]);
     setSeenFiles([]);
     setRagSources([]);
+    setAgentSteps([]);
     setGuardNotice(null);
     setError(null);
     let acc = "";
@@ -169,6 +175,20 @@ export function ChatPanel({
             setSeenFiles(ev.data.files as SeenFileRecord[]);
           } else if (ev.event === "rag_sources" && Array.isArray(ev.data.sources)) {
             setRagSources(ev.data.sources as KbSearchHit[]);
+          } else if (ev.event === "agent_step" && typeof ev.data.step === "string") {
+            const stepId = ev.data.step;
+            const title = String(ev.data.title ?? stepId);
+            const st = String(ev.data.status ?? "running");
+            const lat = typeof ev.data.latency_ms === "number" ? ev.data.latency_ms : undefined;
+            setAgentSteps((prev) => {
+              const idx = prev.findIndex((item) => item.step === stepId);
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { step: stepId, title, status: st, latency_ms: lat };
+                return copy;
+              }
+              return [...prev, { step: stepId, title, status: st, latency_ms: lat }];
+            });
           } else if (ev.event === "guard" && Array.isArray(ev.data.findings)) {
             const rules = (ev.data.findings as Array<{ rule?: string }>)
               .map((f) => f.rule)
@@ -277,6 +297,7 @@ export function ChatPanel({
       model_id: selectedModel || undefined,
       effort,
       kb_collection_ids: selectedKb ? [selectedKb] : [],
+      agent_mode: agentMode,
     });
   }
 
@@ -300,6 +321,8 @@ export function ChatPanel({
       onSelectModel={onSelectModel}
       effort={effort}
       onSelectEffort={onSelectEffort}
+      agentMode={agentMode}
+      onToggleAgentMode={() => setAgentMode((v) => !v)}
       kbCollections={kbCollections}
       selectedKb={selectedKb}
       onSelectKb={setSelectedKb}
@@ -446,6 +469,41 @@ export function ChatPanel({
           <div className="flex-1 overflow-y-auto px-4 pb-8 pt-6">
             <div className="mx-auto max-w-3xl space-y-6">
               <ContextSeenCard records={seenFiles} t={t} />
+              {agentSteps.length > 0 && (
+                <div
+                  className="space-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs"
+                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+                >
+                  <p className="font-semibold" style={{ color: "var(--accent)" }}>
+                    Agent Orchestration (Plan → Execute → Verify)
+                  </p>
+                  <ul className="space-y-1">
+                    {agentSteps.map((st) => (
+                      <li key={st.step} className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2">
+                          <span
+                            className={`inline-block h-2 w-2 rounded-full ${st.status === "running" ? "animate-ping" : ""}`}
+                            style={{
+                              background:
+                                st.status === "done"
+                                  ? "var(--ok)"
+                                  : st.status === "error"
+                                    ? "var(--danger)"
+                                    : "var(--accent)",
+                            }}
+                          />
+                          <span>{st.title}</span>
+                        </span>
+                        {st.latency_ms !== undefined && (
+                          <span className="font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            {(st.latency_ms / 1000).toFixed(1)}s
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {ragSources.length > 0 && (
                 <details
                   className="rounded-xl border px-3.5 py-2.5 text-xs"
@@ -542,6 +600,7 @@ export function ChatPanel({
                                     model_id: selectedModel || undefined,
                                     effort,
                                     kb_collection_ids: selectedKb ? [selectedKb] : [],
+                                    agent_mode: agentMode,
                                   });
                                 }
                               }}
@@ -622,6 +681,7 @@ export function ChatPanel({
                                   model_id: selectedModel || undefined,
                                   effort,
                                   kb_collection_ids: selectedKb ? [selectedKb] : [],
+                                  agent_mode: agentMode,
                                 })
                               }
                               className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"

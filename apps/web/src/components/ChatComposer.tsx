@@ -35,6 +35,8 @@ interface ChatComposerProps {
   onSelectModel: (id: string) => void;
   effort: EffortLevel;
   onSelectEffort: (effort: EffortLevel) => void;
+  agentMode: boolean;
+  onToggleAgentMode: () => void;
   kbCollections: KbCollection[];
   selectedKb: string;
   onSelectKb: (val: string) => void;
@@ -56,6 +58,8 @@ export function ChatComposer({
   onSelectModel,
   effort,
   onSelectEffort,
+  agentMode,
+  onToggleAgentMode,
   kbCollections,
   selectedKb,
   onSelectKb,
@@ -269,6 +273,21 @@ export function ChatComposer({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            disabled={streaming}
+            onClick={onToggleAgentMode}
+            title="Mode Agent (Plan → Execute → Verify): pecah tugas kompleks menjadi 2-3 langkah terverifikasi"
+            className="rounded-full border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+            style={{
+              background: agentMode ? "var(--accent-soft)" : "var(--surface-muted)",
+              borderColor: agentMode ? "var(--accent)" : "var(--border)",
+              color: agentMode ? "var(--accent)" : "var(--ink-muted)",
+            }}
+          >
+            {agentMode ? "Agent: ON" : "Agent"}
+          </button>
 
           {kbCollections.length > 0 && (
             <select
