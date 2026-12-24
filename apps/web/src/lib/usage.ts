@@ -6,6 +6,10 @@ export interface UsageLogItem {
   tokens_out: number;
   cached_tokens?: number;
   tokens_saved?: number;
+  usage_kind?: string | null;
+  estimated_system_tokens?: number | null;
+  estimated_history_tokens?: number | null;
+  estimated_tool_tokens?: number | null;
   cost_usd?: number;
   cache_layer?: string;
   latency_ms: number;
@@ -38,6 +42,15 @@ export interface UserUsageSummary {
   total_cost_usd?: number;
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
+  today_by_model?: ModelUsageItem[];
+  today_usage_kind_tokens?: Record<string, number>;
+  today_by_source?: Array<{
+    source: string;
+    requests: number;
+    tokens_in: number;
+    tokens_out: number;
+    cached_tokens: number;
+  }>;
 }
 
 export function quotaPercent(used: number, quota: number): number {

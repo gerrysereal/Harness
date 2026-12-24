@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +12,7 @@ from app.capacity.limits import (
 )
 from app.db import get_db
 from app.models import UsageLog
-from app.schemas.usage import ModelUsageSummary, UsageLogOut, UserUsageSummary
+from app.schemas.usage import ModelUsageSummary, SourceUsageSummary, UsageLogOut, UserUsageSummary
 from app.security.deps import AuthContext, get_current_auth
 
 router = APIRouter(prefix="/usage", tags=["usage"])
@@ -56,6 +58,55 @@ async def get_my_usage(
         )
         for row in grouped
     ]
+    now = datetime.now(UTC)
+    day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+    today_rows = (
+        await db.execute(
+            select(
+                UsageLog.source,
+                UsageLog.model_id,
+                UsageLog.usage_kind,
+                func.count(UsageLog.id),
+                func.coalesce(func.sum(UsageLog.tokens_in), 0),
+                func.coalesce(func.sum(UsageLog.tokens_out), 0),
+                func.coalesce(func.sum(UsageLog.cached_tokens), 0),
+                func.coalesce(func.sum(UsageLog.tokens_saved), 0),
+                func.coalesce(func.sum(UsageLog.cost_usd), 0.0),
+                func.coalesce(func.sum(UsageLog.latency_ms), 0),
+            )
+            .where(UsageLog.user_id == uid, UsageLog.created_at >= day_start)
+            .group_by(UsageLog.source, UsageLog.model_id, UsageLog.usage_kind)
+        )
+    ).all()
+    by_source: dict[str, SourceUsageSummary] = {}
+    day_models: dict[str, ModelUsageSummary] = {}
+    model_latency: dict[str, int] = {}
+    kind_tokens: dict[str, int] = {}
+    for source, model_id, kind, count, tin, tout, cached, saved, cost, latency in today_rows:
+        label = kind or "unknown"
+        kind_tokens[label] = kind_tokens.get(label, 0) + int(tin) + int(tout)
+        src = by_source.setdefault(
+            source, SourceUsageSummary(source=source, requests=0, tokens_in=0, tokens_out=0)
+        )
+        src.requests += int(count)
+        src.tokens_in += int(tin)
+        src.tokens_out += int(tout)
+        src.cached_tokens += int(cached)
+        mdl = day_models.setdefault(
+            model_id,
+            ModelUsageSummary(
+                model_id=model_id, requests=0, tokens_in=0, tokens_out=0, avg_latency_ms=0
+            ),
+        )
+        mdl.requests += int(count)
+        mdl.tokens_in += int(tin)
+        mdl.tokens_out += int(tout)
+        mdl.cached_tokens += int(cached)
+        mdl.tokens_saved += int(saved)
+        mdl.cost_usd += float(cost)
+        model_latency[model_id] = model_latency.get(model_id, 0) + int(latency)
+    for model_id, mdl in day_models.items():
+        mdl.avg_latency_ms = round(model_latency[model_id] / max(mdl.requests, 1))
     recent_rows = (
         await db.scalars(
             select(UsageLog)
@@ -79,4 +130,7 @@ async def get_my_usage(
         total_cost_usd=round(sum(m.cost_usd for m in by_model), 6),
         by_model=by_model,
         recent=[UsageLogOut.model_validate(r) for r in recent_rows],
+        today_by_source=sorted(by_source.values(), key=lambda x: x.source),
+        today_by_model=sorted(day_models.values(), key=lambda x: x.model_id),
+        today_usage_kind_tokens=kind_tokens,
     )

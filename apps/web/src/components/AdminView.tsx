@@ -301,6 +301,20 @@ export function AdminView() {
     await loadAll();
   }
 
+  async function onPatchUserTokenLimit(u: AdminUser, val: number) {
+    if (!Number.isInteger(val) || val < 1 || val > 50_000_000 || val === u.daily_token_quota) return;
+    try {
+      await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
+        method: "PATCH",
+        csrfToken: csrf,
+        body: JSON.stringify({ daily_token_quota: val }),
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memperbarui kuota token");
+    }
+  }
+
   async function onPatchUserCostLimit(u: AdminUser, val: number) {
     if (Number.isNaN(val) || val < 0 || val === (u.daily_cost_limit_usd ?? 0)) return;
     await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
@@ -713,6 +727,16 @@ export function AdminView() {
                   className="mt-1.5 inline-flex items-center gap-1.5 text-[11px]"
                   style={{ color: "var(--ink-muted)" }}
                 >
+                  <span>Limit token harian</span>
+                  <input
+                    type="number" step="1000" min="1" max="50000000"
+                    defaultValue={u.daily_token_quota}
+                    onBlur={(e) => void onPatchUserTokenLimit(u, Number(e.target.value))}
+                    className="w-24 rounded border px-1.5 py-0.5 font-mono"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                  />
+                </label>
+                <label className="mt-1.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-muted)" }}>
                   <span>Limit biaya harian ($, 0 = tanpa batas)</span>
                   <input
                     type="number"

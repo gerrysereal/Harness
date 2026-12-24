@@ -350,3 +350,260 @@ async def test_parallel_api_admission_until_stream_finishes(
         assert completed.status_code == 200
         third = await client.post("/v1/chat/completions", json=payload, headers=headers)
         assert third.status_code == 200
+
+
+async def test_api_preflight_blocks_large_prompt_without_upstream(
+    protected_app: tuple[Any, FixtureProvider],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, spy = protected_app
+    monkeypatch.setenv("API_MAX_INPUT_TOKENS", "120")
+    get_settings.cache_clear()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            headers = await account(client, "fixture")
+            res = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": "fixture",
+                    "messages": [
+                        {"role": "system", "content": "x" * 500},
+                        {"role": "user", "content": "hi"},
+                    ],
+                    "tools": [{"type": "function", "function": {"name": "calculator"}}],
+                },
+            )
+            assert res.status_code == 400
+            assert "Estimated input" in res.text
+            assert len(spy.calls) == 0
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_api_usage_metadata_and_quota_cache_hit(
+    protected_app: tuple[Any, FixtureProvider],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from sqlalchemy import select
+
+    from app.models import UsageLog, User
+
+    app, spy = protected_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        headers = await account(client, "fixture")
+        payload = {
+            "model": "fixture",
+            "messages": [
+                {"role": "system", "content": "fixture alpha"},
+                {"role": "user", "content": "produce fixture response"},
+            ],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        first = await client.post("/v1/chat/completions", headers=headers, json=payload)
+        assert first.status_code == 200
+        assert int(first.headers["X-Harness-Estimated-System"]) > 0
+        events = [
+            json.loads(line[6:]) for line in first.text.splitlines() if line.startswith("data: {")
+        ]
+        assert events[-1]["choices"] == []
+        assert events[-1]["usage"]["total_tokens"] == 16
+        async with db_session_factory() as db:
+            row = (await db.scalars(select(UsageLog))).one()
+            assert row.usage_kind == "reported"
+            assert row.estimated_system_tokens and row.estimated_history_tokens
+            user = (await db.scalars(select(User))).one()
+            user.daily_token_quota = 16
+            await db.commit()
+        hit = await client.post("/v1/chat/completions", headers=headers, json=payload)
+        assert hit.status_code == 200 and hit.headers["X-Harness-Cache"] == "HIT"
+        miss = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={**payload, "messages": [{"role": "user", "content": "a totally different task"}]},
+        )
+        assert miss.status_code == 429
+        assert len(spy.calls) == 1
+
+
+async def test_rejected_provider_request_does_not_fabricate_token_usage(
+    protected_app: tuple[Any, FixtureProvider],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from sqlalchemy import select
+
+    from app.chat.provider import ErrorEvent
+    from app.models import UsageLog
+
+    app, _ = protected_app
+
+    class Rejector:
+        async def stream_chat(
+            self,
+            model: ModelConfig,
+            messages: list[ChatTurn],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> AsyncIterator[StreamEvent]:
+            yield ErrorEvent("fixture rejected", upstream_rejected=True)
+
+    app.dependency_overrides[get_chat_provider] = lambda: Rejector()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        headers = await account(client, "fixture")
+        result = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "fixture",
+                "messages": [{"role": "user", "content": "fixture query"}],
+            },
+        )
+        assert result.status_code == 502
+        async with db_session_factory() as db:
+            row = (await db.scalars(select(UsageLog))).one()
+            assert row.usage_kind == "rejected" and row.tokens_in == row.tokens_out == 0
+            assert row.estimated_history_tokens and row.estimated_history_tokens > 0
+
+
+async def test_usage_dashboard_separates_today_and_lifetime(
+    protected_app: tuple[Any, FixtureProvider],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from app.models import UsageLog, User
+
+    app, _ = protected_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await account(client, "fixture")
+        async with db_session_factory() as db:
+            user = (await db.scalars(select(User))).one()
+            db.add_all(
+                [
+                    UsageLog(
+                        user_id=user.id,
+                        model_id="fixture",
+                        source="web",
+                        tokens_in=100,
+                        tokens_out=10,
+                        created_at=datetime.now(UTC) - timedelta(days=2),
+                    ),
+                    UsageLog(
+                        user_id=user.id,
+                        model_id="fixture",
+                        source="api",
+                        tokens_in=20,
+                        tokens_out=5,
+                    ),
+                ]
+            )
+            await db.commit()
+        res = await client.get("/usage/me")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["today_tokens_used"] == 25
+        assert data["today_by_source"][0]["source"] == "api"
+        assert data["today_by_model"][0]["tokens_in"] == 20
+        assert data["by_model"][0]["tokens_in"] == 120
+
+
+async def test_preflight_caps_max_output_to_remaining_quota(
+    protected_app: tuple[Any, FixtureProvider],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from sqlalchemy import select
+
+    from app.chat.provider import OpenAICompatibleProvider
+    from app.models import User
+
+    app, _ = protected_app
+    limits: list[int] = []
+
+    class CaptureProvider(OpenAICompatibleProvider):
+        async def stream_chat(
+            self,
+            model: ModelConfig,
+            messages: list[ChatTurn],
+            tools: list[dict[str, Any]] | None = None,
+            **kwargs: Any,
+        ) -> AsyncIterator[StreamEvent]:
+            limits.append(kwargs["max_tokens_override"])
+            yield DeltaEvent("fixture completion")
+            yield DoneEvent(prompt_tokens=12, completion_tokens=4)
+
+    app.dependency_overrides[get_chat_provider] = lambda: CaptureProvider()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        headers = await account(client, "fixture")
+        async with db_session_factory() as db:
+            user = (await db.scalars(select(User))).one()
+            user.daily_token_quota = 100
+            await db.commit()
+        result = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "fixture",
+                "max_tokens": 512,
+                "messages": [{"role": "user", "content": "fixture query"}],
+            },
+        )
+        assert result.status_code == 200
+        assert limits == [100 - int(result.headers["X-Harness-Estimated-Input"])]
+        assert int(result.headers["X-Harness-Max-Output"]) == limits[0]
+
+
+async def test_provider_usage_option_fallback_does_not_repeat_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.chat.provider import OpenAICompatibleProvider
+
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if "stream_options" in body:
+            return httpx.Response(400, json={"error": {"message": "unsupported stream_options"}})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=(
+                'data: {"choices":[{"delta":{"content":"fixture"},"finish_reason":"stop"}]}\n\n'
+                'data: {"usage":{"prompt_tokens":21,"completion_tokens":3}}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(handler), trust_env=False),
+    )
+    provider = OpenAICompatibleProvider()
+    model = ModelConfig(
+        id="fixture",
+        display_name="fixture",
+        base_url="https://mock.example/v1",
+        api_key_encrypted="",
+        max_output=512,
+        temperature=0.3,
+    )
+    for _ in range(2):
+        events = [ev async for ev in provider.stream_chat(model, [ChatTurn("user", "fixture")])]
+        assert any(isinstance(ev, DoneEvent) and ev.prompt_tokens == 21 for ev in events)
+    assert len(sent) == 3
+    assert "stream_options" in sent[0]
+    assert "stream_options" not in sent[1] and "stream_options" not in sent[2]

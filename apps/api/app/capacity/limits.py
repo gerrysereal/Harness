@@ -110,8 +110,14 @@ async def get_today_cost_usd(db: AsyncSession, user_id: uuid.UUID) -> float:
     return float(total or 0.0)
 
 
-async def enforce_user_capacity(db: AsyncSession, user: User) -> None:
-    enforce_user_rate_limit(user)
+async def enforce_user_capacity(
+    db: AsyncSession,
+    user: User,
+    *,
+    check_rate: bool = True,
+) -> None:
+    if check_rate:
+        enforce_user_rate_limit(user)
     used = await get_today_tokens_used(db, user.id)
     quota = effective_daily_quota(user)
     if used >= quota:
@@ -143,6 +149,10 @@ async def record_usage(
     tokens_saved: int = 0,
     cost_usd: float = 0.0,
     cache_layer: str = "none",
+    usage_kind: str | None = None,
+    estimated_system_tokens: int | None = None,
+    estimated_history_tokens: int | None = None,
+    estimated_tool_tokens: int | None = None,
 ) -> UsageLog:
     row = UsageLog(
         user_id=user_id,
@@ -153,6 +163,10 @@ async def record_usage(
         tokens_out=max(0, tokens_out),
         cached_tokens=max(0, cached_tokens),
         tokens_saved=max(0, tokens_saved),
+        usage_kind=usage_kind,
+        estimated_system_tokens=estimated_system_tokens,
+        estimated_history_tokens=estimated_history_tokens,
+        estimated_tool_tokens=estimated_tool_tokens,
         cost_usd=max(0.0, cost_usd),
         cache_layer=cache_layer[:24],
         latency_ms=max(0, latency_ms),

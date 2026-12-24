@@ -43,6 +43,7 @@ class DoneEvent:
 @dataclass(frozen=True)
 class ErrorEvent:
     message: str
+    upstream_rejected: bool = False
 
 
 StreamEvent = DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
@@ -93,6 +94,10 @@ def _serialize_message(turn: ChatTurn) -> dict[str, Any]:
 
 
 class OpenAICompatibleProvider:
+    def __init__(self) -> None:
+        # Small per-process compatibility memo; prevents repeated 4xx probes.
+        self._no_stream_usage: set[tuple[str, str]] = set()
+
     async def stream_chat(
         self,
         model: ModelConfig,
@@ -126,10 +131,12 @@ class OpenAICompatibleProvider:
             if tool_choice is not None:
                 base_payload["tool_choice"] = tool_choice
 
-        attempts: list[dict[str, Any]] = []
-        if reasoning_effort in ("low", "medium", "high") and reasoning_effort != "medium":
-            attempts.append({**base_payload, "reasoning_effort": reasoning_effort})
-        attempts.append(base_payload)
+        upstream_key = (url, model.effective_upstream_id)
+        payload = dict(base_payload)
+        if upstream_key not in self._no_stream_usage:
+            payload["stream_options"] = {"include_usage": True}
+        if reasoning_effort in ("low", "high"):
+            payload["reasoning_effort"] = reasoning_effort
 
         # Bounded read timeout prevents dead upstream proxies from hanging forever.
         timeout = httpx.Timeout(connect=20.0, read=65.0, write=30.0, pool=20.0)
@@ -144,7 +151,7 @@ class OpenAICompatibleProvider:
                 trust_env=not public_only,
                 follow_redirects=False,
             ) as client:
-                for idx, payload in enumerate(attempts):
+                for _attempt in range(3):
                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
                         if resp.status_code >= 400:
                             error_buffer = bytearray()
@@ -154,17 +161,22 @@ class OpenAICompatibleProvider:
                                     break
                             detail = _extract_error_detail(bytes(error_buffer))
                             low = detail.lower()
-                            # Auto-fallback if upstream rejects reasoning_effort field.
-                            if (
-                                idx == 0
-                                and len(attempts) > 1
-                                and resp.status_code in (400, 422)
-                                and any(
+                            # Retry only explicit parameter rejection before any generated output.
+                            if resp.status_code in (400, 422):
+                                if "stream_options" in payload and (
+                                    "stream_options" in low or "include_usage" in low
+                                ):
+                                    payload.pop("stream_options")
+                                    if len(self._no_stream_usage) >= 128:
+                                        self._no_stream_usage.clear()
+                                    self._no_stream_usage.add(upstream_key)
+                                    continue
+                                if "reasoning_effort" in payload and any(
                                     k in low
                                     for k in ("reasoning_effort", "unknown", "extra", "invalid")
-                                )
-                            ):
-                                continue
+                                ):
+                                    payload.pop("reasoning_effort")
+                                    continue
                             if has_images and any(
                                 k in low for k in ("image", "vision", "multimodal", "unsupported")
                             ):
@@ -178,7 +190,9 @@ class OpenAICompatibleProvider:
                                 return
                             suffix = f": {detail}" if detail else ""
                             yield ErrorEvent(
-                                message=f"Model upstream error ({resp.status_code}){suffix}"
+                                message=f"Model upstream error ({resp.status_code}){suffix}",
+                                upstream_rejected=resp.status_code
+                                in (400, 401, 403, 404, 422, 429),
                             )
                             return
 

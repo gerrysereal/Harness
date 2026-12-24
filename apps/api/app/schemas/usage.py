@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class UsageLogOut(BaseModel):
@@ -14,11 +14,23 @@ class UsageLogOut(BaseModel):
     tokens_out: int
     cached_tokens: int = 0
     tokens_saved: int = 0
+    usage_kind: str | None = None
+    estimated_system_tokens: int | None = None
+    estimated_history_tokens: int | None = None
+    estimated_tool_tokens: int | None = None
     cost_usd: float = 0.0
     cache_layer: str = "none"
     latency_ms: int
     status: str
     created_at: datetime
+
+
+class SourceUsageSummary(BaseModel):
+    source: str
+    requests: int
+    tokens_in: int
+    tokens_out: int
+    cached_tokens: int = 0
 
 
 class ModelUsageSummary(BaseModel):
@@ -46,3 +58,6 @@ class UserUsageSummary(BaseModel):
     total_cost_usd: float = 0.0
     by_model: list[ModelUsageSummary]
     recent: list[UsageLogOut]
+    today_by_source: list[SourceUsageSummary] = Field(default_factory=list)
+    today_by_model: list[ModelUsageSummary] = Field(default_factory=list)
+    today_usage_kind_tokens: dict[str, int] = Field(default_factory=dict)

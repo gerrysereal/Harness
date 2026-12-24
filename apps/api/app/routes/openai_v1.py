@@ -12,20 +12,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import (
     calculate_cost_usd,
+    effective_daily_quota,
     enforce_user_capacity,
+    enforce_user_rate_limit,
     get_capacity_api_user,
+    get_today_tokens_used,
     record_usage,
 )
 from app.capacity.queue import model_queue
-from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens, fit_context_budget
+from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens
 from app.chat.optimizer import optimize_turns, response_cache, semantic_cache
-from app.chat.prompt import SYSTEM_PROMPT
 from app.chat.provider import (
     ChatProvider,
     DeltaEvent,
     DoneEvent,
     ErrorEvent,
     OpenAICompatibleProvider,
+    ReasoningDeltaEvent,
     ToolCallDeltaEvent,
 )
 from app.chat.service import get_chat_provider, resolve_model_with_route
@@ -81,9 +84,9 @@ async def v1_list_models(
 def _build_turns(
     payload: OpenAIChatRequest, model: ModelConfig, *, compress: bool = True
 ) -> tuple[list[ChatTurn], int, int]:
-    settings = get_settings()
-    sys_parts = [m.content for m in payload.messages if m.role == "system" and m.content]
-    history = [
+    # API clients own the system prompt and tool protocol. Never append the web
+    # personality prompt or truncate Cline's tool history silently.
+    turns = [
         ChatTurn(
             role=m.role,
             content=m.content,
@@ -91,43 +94,27 @@ def _build_turns(
             tool_call_id=m.tool_call_id,
         )
         for m in payload.messages
-        if m.role != "system"
     ]
-    if not history:
-        history = [ChatTurn(role="user", content=sys_parts[-1] if sys_parts else "")]
-    tokens_saved = 0
-    if compress:
-        history, tokens_saved = optimize_turns(history, model.id)
-    system_prompt = "\n\n".join(sys_parts) if sys_parts else None
-    max_out = min(payload.max_tokens or model.max_output, model.max_output)
-    if any(t.tool_calls or t.tool_call_id or t.role == "tool" for t in history):
-        # Tool results and the calls that produced them must never be separated/truncated.
-        messages = [ChatTurn(role="system", content=system_prompt or SYSTEM_PROMPT), *history]
-        estimate = sum(count_turn_tokens(t, model.id) for t in messages)
-        if payload.tools:
-            estimate += count_tokens(json.dumps(payload.tools), model.id)
-        if estimate + max_out + settings.context_margin_tokens > model.context_limit:
-            raise HTTPException(status_code=400, detail="Tool conversation exceeds context limit")
-        return messages, estimate, tokens_saved
-    budget = (
-        fit_context_budget(
-            history=history,
-            context_limit=model.context_limit,
-            max_output=max_out,
-            margin=settings.context_margin_tokens,
-            system_prompt=system_prompt,
-            model_id=model.id,
-        )
-        if system_prompt
-        else fit_context_budget(
-            history=history,
-            context_limit=model.context_limit,
-            max_output=max_out,
-            margin=settings.context_margin_tokens,
-            model_id=model.id,
-        )
+    tool_conversation = bool(payload.tools) or any(
+        t.tool_calls or t.tool_call_id or t.role == "tool" for t in turns
     )
-    return budget.messages, budget.prompt_tokens, tokens_saved
+    saved = 0
+    if compress and not tool_conversation:
+        turns, saved = optimize_turns(turns, model.id)
+    return turns, sum(count_turn_tokens(t, model.id) for t in turns), saved
+
+
+def _prompt_breakdown(
+    turns: list[ChatTurn], model: ModelConfig, payload: OpenAIChatRequest
+) -> tuple[int, int, int]:
+    system = sum(count_turn_tokens(t, model.id) for t in turns if t.role == "system")
+    history = sum(count_turn_tokens(t, model.id) for t in turns if t.role != "system")
+    tools = 0
+    if payload.tools and model.supports_tools:
+        tools = count_tokens(json.dumps(payload.tools, separators=(",", ":")), model.id)
+        if payload.tool_choice is not None:
+            tools += count_tokens(json.dumps(payload.tool_choice), model.id)
+    return system, history, tools
 
 
 @router.post("/chat/completions", response_model=None)
@@ -138,7 +125,7 @@ async def v1_chat_completions(
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
-    await enforce_user_capacity(db, user)
+    enforce_user_rate_limit(user)
     cd_rem = guard_cooldown.check_remaining(user.id)
     if cd_rem > 0:
         await log_guard_incident(
@@ -165,9 +152,7 @@ async def v1_chat_completions(
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
     blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
-    raw_turns, prompt_est, tokens_saved = _build_turns(
-        payload, model, compress=opt_cfg.compress_context
-    )
+    raw_turns, _, tokens_saved = _build_turns(payload, model, compress=opt_cfg.compress_context)
     turns: list[ChatTurn] = []
     for t in raw_turns:
         if t.role == "user":
@@ -211,6 +196,13 @@ async def v1_chat_completions(
             turns.append(replace(t, content=rep.sanitized_text))
         else:
             turns.append(t)
+    system_est, history_est, tool_est = _prompt_breakdown(turns, model, payload)
+    prompt_est = system_est + history_est + tool_est
+    settings = get_settings()
+    requested_max = min(payload.max_tokens or model.max_output, model.max_output)
+    if settings.api_max_output_tokens > 0:
+        requested_max = min(requested_max, settings.api_max_output_tokens)
+    include_usage = bool(payload.stream_options and payload.stream_options.include_usage)
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts = int(time.time())
     effective_temp = payload.temperature if payload.temperature is not None else model.temperature
@@ -233,7 +225,7 @@ async def v1_chat_completions(
             model.api_key_encrypted,
             model.temperature,
             effective_temp,
-            min(payload.max_tokens or model.max_output, model.max_output),
+            requested_max,
             repr(guard_cfg),
         ],
         separators=(",", ":"),
@@ -321,8 +313,13 @@ async def v1_chat_completions(
             latency_ms=1,
             status_label="cache_hit",
             source="api",
+            usage_kind="cache",
+            estimated_system_tokens=system_est,
+            estimated_history_tokens=history_est,
+            estimated_tool_tokens=tool_est,
         )
         cache_headers = {
+            "X-Harness-Estimated-Input": str(prompt_est),
             "X-Harness-Cache": "HIT",
             "X-Harness-Cache-Layer": cache_hit_layer,
             "X-Harness-Tokens-Saved": str(total_saved),
@@ -361,6 +358,18 @@ async def v1_chat_completions(
                     ],
                 }
                 yield f"data: {json.dumps(final_obj)}\n\n"
+                if include_usage:
+                    usage_chunk = {
+                        **final_obj,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "prompt_tokens_details": {"cached_tokens": 0},
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(
@@ -390,7 +399,39 @@ async def v1_chat_completions(
             headers=cache_headers,
         )
 
+    # Cache hits incur no provider tokens. Enforce limits before any upstream call.
+    await enforce_user_capacity(db, user, check_rate=False)
+    context_available = model.context_limit - settings.context_margin_tokens - prompt_est
+    if settings.api_max_input_tokens > 0 and prompt_est > settings.api_max_input_tokens:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Estimated input {prompt_est} exceeds API limit {settings.api_max_input_tokens}; "
+                "compact the task context or adjust the configured API limit."
+            ),
+        )
+    if context_available < 1:
+        raise HTTPException(status_code=400, detail="Estimated prompt exceeds model context limit")
+    max_output = min(requested_max, context_available)
+    if settings.api_enforce_estimated_quota:
+        remaining = effective_daily_quota(user) - await get_today_tokens_used(db, user.id)
+        if remaining <= prompt_est:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Daily token quota: {remaining} remaining; estimated input {prompt_est}. "
+                    "Compact context or wait for quota reset."
+                ),
+            )
+        max_output = min(max_output, remaining - prompt_est)
+    # Do not cache incomplete or lower-budget answers under the full-generation cache key.
+    cache_eligible = cache_eligible and max_output == requested_max
     miss_headers = {
+        "X-Harness-Estimated-Input": str(prompt_est),
+        "X-Harness-Estimated-System": str(system_est),
+        "X-Harness-Estimated-History": str(history_est),
+        "X-Harness-Estimated-Tools": str(tool_est),
+        "X-Harness-Max-Output": str(max_output),
         "X-Harness-Cache": "MISS",
         "X-Harness-Tokens-Saved": str(tokens_saved),
         "X-Harness-Model": model.id,
@@ -404,6 +445,8 @@ async def v1_chat_completions(
             started = time.monotonic()
             chunks: list[str] = []
             tokens_in = prompt_est
+            input_reported = False
+            reason_est = 0
             tokens_out_reported: int | None = None
             cached_tokens = 0
             status_label = "cancelled"
@@ -418,9 +461,7 @@ async def v1_chat_completions(
                         model=model,
                         messages=turns,
                         tools=payload.tools,
-                        max_tokens_override=min(
-                            payload.max_tokens or model.max_output, model.max_output
-                        ),
+                        max_tokens_override=max_output,
                         reasoning_effort=payload.reasoning_effort,
                         temperature_override=payload.temperature,
                         tool_choice=payload.tool_choice,
@@ -447,10 +488,23 @@ async def v1_chat_completions(
                             ],
                         }
                         yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
+                    elif isinstance(ev, ReasoningDeltaEvent):
+                        reason_est += count_tokens(ev.content, model.id)
                     elif isinstance(ev, ToolCallDeltaEvent):
                         merge_call(calls, ev)
                     elif isinstance(ev, ErrorEvent):
-                        status_label = "error"
+                        status_label = (
+                            "rejected"
+                            if ev.upstream_rejected
+                            and not (
+                                chunks
+                                or calls
+                                or reason_est
+                                or input_reported
+                                or tokens_out_reported
+                            )
+                            else "error"
+                        )
                         error_obj = {"error": {"message": guard_output(ev.message)}}
                         yield f"data: {json.dumps(error_obj)}\n\n"
                         return
@@ -459,6 +513,7 @@ async def v1_chat_completions(
                             finish_reason = ev.finish_reason
                         if ev.prompt_tokens is not None:
                             tokens_in = ev.prompt_tokens
+                            input_reported = True
                         if ev.completion_tokens is not None:
                             tokens_out_reported = ev.completion_tokens
                         if ev.cached_tokens is not None and ev.cached_tokens > 0:
@@ -519,6 +574,27 @@ async def v1_chat_completions(
                     ],
                 }
                 yield f"data: {json.dumps(final_obj)}\n\n"
+                if include_usage:
+                    out_count = (
+                        tokens_out_reported
+                        if tokens_out_reported is not None
+                        else (
+                            count_tokens("".join(chunks), model.id)
+                            + reason_est
+                            + (count_tokens(json.dumps(calls), model.id) if calls else 0)
+                        )
+                    )
+                    usage_chunk = {
+                        **final_obj,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": tokens_in,
+                            "completion_tokens": out_count,
+                            "total_tokens": tokens_in + out_count,
+                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
                 ticket.release()
@@ -528,6 +604,8 @@ async def v1_chat_completions(
                         tokens_out_reported
                         if tokens_out_reported is not None
                         else count_tokens("".join(chunks), model.id)
+                        + reason_est
+                        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
                     )
                     if (
                         status_label == "ok"
@@ -554,6 +632,9 @@ async def v1_chat_completions(
                                 ttl_sec=opt_cfg.cache_ttl_sec,
                                 namespace=semantic_namespace,
                             )
+                    if status_label == "rejected":
+                        tokens_in = 0
+                        t_out = 0
                     if cached_tokens > 0:
                         response_cache.record_provider_cached(cached_tokens)
                     await record_usage(
@@ -569,6 +650,18 @@ async def v1_chat_completions(
                         latency_ms=int((time.monotonic() - started) * 1000),
                         status_label=status_label,
                         source="api",
+                        usage_kind=(
+                            "rejected"
+                            if status_label == "rejected"
+                            else "reported"
+                            if input_reported and tokens_out_reported is not None
+                            else "mixed"
+                            if input_reported or tokens_out_reported is not None
+                            else "estimated"
+                        ),
+                        estimated_system_tokens=system_est,
+                        estimated_history_tokens=history_est,
+                        estimated_tool_tokens=tool_est,
                     )
 
         wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
@@ -582,6 +675,8 @@ async def v1_chat_completions(
     started = time.monotonic()
     chunks: list[str] = []
     tokens_in = prompt_est
+    input_reported = False
+    reason_est = 0
     tokens_out_reported: int | None = None
     cached_tokens = 0
     calls: dict[int, dict[str, str]] = {}
@@ -596,7 +691,7 @@ async def v1_chat_completions(
                 model=model,
                 messages=turns,
                 tools=payload.tools,
-                max_tokens_override=min(payload.max_tokens or model.max_output, model.max_output),
+                max_tokens_override=max_output,
                 reasoning_effort=payload.reasoning_effort,
                 temperature_override=payload.temperature,
                 tool_choice=payload.tool_choice,
@@ -607,10 +702,17 @@ async def v1_chat_completions(
         async for ev in stream_iter:
             if isinstance(ev, DeltaEvent):
                 chunks.append(ev.content)
+            elif isinstance(ev, ReasoningDeltaEvent):
+                reason_est += count_tokens(ev.content, model.id)
             elif isinstance(ev, ToolCallDeltaEvent):
                 merge_call(calls, ev)
             elif isinstance(ev, ErrorEvent):
-                status_label = "error"
+                status_label = (
+                    "rejected"
+                    if ev.upstream_rejected
+                    and not (chunks or calls or reason_est or input_reported or tokens_out_reported)
+                    else "error"
+                )
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY, detail=guard_output(ev.message)
                 )
@@ -619,6 +721,7 @@ async def v1_chat_completions(
                     finish_reason = ev.finish_reason
                 if ev.prompt_tokens is not None:
                     tokens_in = ev.prompt_tokens
+                    input_reported = True
                 if ev.completion_tokens is not None:
                     tokens_out_reported = ev.completion_tokens
                 if ev.cached_tokens is not None and ev.cached_tokens > 0:
@@ -637,7 +740,12 @@ async def v1_chat_completions(
                 tokens_out_reported
                 if tokens_out_reported is not None
                 else count_tokens(full_text, model.id)
+                + reason_est
+                + (count_tokens(json.dumps(calls), model.id) if calls else 0)
             )
+            if status_label == "rejected":
+                tokens_in = 0
+                t_out = 0
             if cached_tokens > 0:
                 response_cache.record_provider_cached(cached_tokens)
             await record_usage(
@@ -653,12 +761,28 @@ async def v1_chat_completions(
                 latency_ms=int((time.monotonic() - started) * 1000),
                 status_label=status_label,
                 source="api",
+                usage_kind=(
+                    "rejected"
+                    if status_label == "rejected"
+                    else "reported"
+                    if input_reported and tokens_out_reported is not None
+                    else "mixed"
+                    if input_reported or tokens_out_reported is not None
+                    else "estimated"
+                ),
+                estimated_system_tokens=system_est,
+                estimated_history_tokens=history_est,
+                estimated_tool_tokens=tool_est,
             )
 
     content = "".join(chunks)
     content = guard_output(content)
     final_out = (
-        tokens_out_reported if tokens_out_reported is not None else count_tokens(content, model.id)
+        tokens_out_reported
+        if tokens_out_reported is not None
+        else count_tokens("".join(chunks), model.id)
+        + reason_est
+        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
     )
     if content and cache_eligible and not calls and finish_reason == "stop":
         response_cache.put(cache_key, content, tokens_in, final_out, ttl_sec=opt_cfg.cache_ttl_sec)
@@ -694,6 +818,7 @@ async def v1_chat_completions(
                 "prompt_tokens": tokens_in,
                 "completion_tokens": final_out,
                 "total_tokens": tokens_in + final_out,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
             },
         },
         headers=miss_headers,

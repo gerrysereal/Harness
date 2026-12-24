@@ -62,6 +62,8 @@ export function UsageView() {
   }
 
   const pct = quotaPercent(data.today_tokens_used, data.daily_token_quota);
+  const models = data.today_by_model ?? data.by_model;
+  const hasToday = data.today_by_model !== undefined;
 
   return (
     <main className="mx-auto max-w-3xl space-y-6 px-5 py-8">
@@ -86,26 +88,43 @@ export function UsageView() {
           <div className="h-full" style={{ width: `${pct}%`, background: "var(--accent)" }} />
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
-          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total: {data.total_requests} req
+          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total historis: {data.total_requests} req · Reset 00:00 UTC
           {(data.daily_cost_limit_usd ?? 0) > 0 && (
             <>
               {" "}· Budget hari ini: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
             </>
           )}
         </p>
+        {data.today_by_source && data.today_by_source.length > 0 && (
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 text-xs">
+            {data.today_by_source.map((source) => (
+              <div key={source.source} className="rounded-lg border px-3 py-2">
+                <span className="font-medium">{source.source.toUpperCase()} · hari ini</span>
+                <p className="mt-1 font-mono">{(source.tokens_in + source.tokens_out).toLocaleString()} tok · {source.requests} req</p>
+                <p style={{ color: "var(--ink-muted)" }}>{source.tokens_in.toLocaleString()} in / {source.tokens_out.toLocaleString()} out · {source.cached_tokens.toLocaleString()} cached</p>
+              </div>
+            ))}
+          </div>
+        )}
+        {data.today_usage_kind_tokens && (
+          <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+            Provenance hari ini: {Object.entries(data.today_usage_kind_tokens).map(([kind, tokens]) =>
+              `${kind}: ${tokens.toLocaleString()} tok`).join(" · ")}
+          </p>
+        )}
         <div className="mt-3 grid gap-2 sm:grid-cols-3 text-xs">
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
             <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Estimasi Biaya Total</span>
             <p className="mt-0.5 font-mono font-semibold">{formatUsd(data.total_cost_usd)}</p>
           </div>
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache</span>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache (historis)</span>
             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
               {(data.total_cached_tokens ?? 0).toLocaleString()} tok
             </p>
           </div>
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat</span>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat (historis)</span>
             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
               {(data.total_tokens_saved ?? 0).toLocaleString()} tok
             </p>
@@ -117,8 +136,8 @@ export function UsageView() {
         className="rounded-[var(--radius-md)] border p-4"
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
-        <h2 className="text-sm font-semibold">{t.byModelTitle}</h2>
-        {data.by_model.length === 0 ? (
+        <h2 className="text-sm font-semibold">{t.byModelTitle} · {hasToday ? "hari ini (UTC)" : "historis"}</h2>
+        {models.length === 0 ? (
           <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
             {t.emptyUsage}
           </p>
@@ -137,7 +156,7 @@ export function UsageView() {
                 </tr>
               </thead>
               <tbody>
-                {data.by_model.map((m) => (
+                {models.map((m) => (
                   <tr key={m.model_id} className="border-b last:border-0" style={{ borderColor: "var(--border)" }}>
                     <td className="py-2 font-mono">{m.model_id}</td>
                     <td className="py-2">{m.requests}</td>
@@ -167,14 +186,20 @@ export function UsageView() {
           <ul className="mt-2 divide-y text-xs" style={{ borderColor: "var(--border)" }}>
             {data.recent.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <span className="font-mono">{r.model_id}</span>
+                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}</span>
                 <span style={{ color: "var(--ink-muted)" }}>
                   {r.tokens_in} in / {r.tokens_out} out
                   {(r.cached_tokens ?? 0) > 0 ? ` · ${r.cached_tokens} cached` : ""}
                   {(r.cost_usd ?? 0) > 0 ? ` · ${formatUsd(r.cost_usd)}` : ""}
                   {r.cache_layer && r.cache_layer !== "none" ? ` · [${r.cache_layer}]` : ""}
                   {" "}· {formatLatencyMs(r.latency_ms)} · {r.status}
+                  {r.usage_kind ? ` · ${r.usage_kind}` : " · provenance unknown"}
                 </span>
+                {r.estimated_system_tokens != null && (
+                  <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
+                    Est: system {r.estimated_system_tokens} · history {r.estimated_history_tokens ?? 0} · tools {r.estimated_tool_tokens ?? 0}
+                  </span>
+                )}
               </li>
             ))}
           </ul>
