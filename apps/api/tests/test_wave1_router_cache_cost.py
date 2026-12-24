@@ -17,7 +17,13 @@ from app.chat.optimizer import (
     semantic_cache,
     tool_result_cache,
 )
-from app.chat.provider import DeltaEvent, DoneEvent, ErrorEvent, StreamEvent
+from app.chat.provider import (
+    DeltaEvent,
+    DoneEvent,
+    ErrorEvent,
+    StreamEvent,
+    _parse_chunk,
+)
 from app.chat.router import RouterSettings, classify_prompt_tier, pick_routed_model
 from app.chat.service import get_chat_provider
 from app.config import get_settings
@@ -388,3 +394,17 @@ async def test_wave1_end_to_end_router_fallback_semantic_cache_and_cost_cap(
             )
             assert row is not None
             assert row.context_summary_upto_count == 0
+
+
+def test_provider_parses_in_stream_errors_and_non_sse_json() -> None:
+    err_evs = _parse_chunk('{"error":{"message":"Upstream gateway timeout (504)"}}')
+    assert len(err_evs) == 1
+    assert isinstance(err_evs[0], ErrorEvent)
+    assert "timeout" in err_evs[0].message.lower()
+
+    non_sse_evs = _parse_chunk(
+        '{"choices":[{"message":{"content":"Halo dari respons JSON biasa"}}]}'
+    )
+    assert any(
+        isinstance(e, DeltaEvent) and "JSON biasa" in e.content for e in non_sse_evs
+    )

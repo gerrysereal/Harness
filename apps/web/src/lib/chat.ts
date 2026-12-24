@@ -94,7 +94,13 @@ export async function streamSsePost(
   let buffer = "";
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      if (buffer.trim()) {
+        const { events } = parseSseBlocks(`${buffer}\n\n`);
+        for (const ev of events) opts.onEvent(ev);
+      }
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
     const { events, rest } = parseSseBlocks(buffer);
     buffer = rest;

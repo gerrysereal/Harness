@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     auth_rate_limit_max: int = 15
     auth_rate_limit_window_sec: int = 300
-    sse_keepalive_sec: float = 15.0
+    sse_keepalive_sec: float = 5.0
     context_margin_tokens: int = 256
     upload_dir: str = "./uploads"
     max_upload_bytes: int = 10 * 1024 * 1024

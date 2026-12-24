@@ -140,6 +140,7 @@ export function ChatPanel({
     setError(null);
     let acc = "";
     let accReasoning = "";
+    let gotError = false;
     try {
       await streamSsePost(path, body, {
         csrfToken: csrf,
@@ -224,12 +225,14 @@ export function ChatPanel({
             acc += ev.data.content;
             setStreamingText(acc);
           } else if (ev.event === "error" && typeof ev.data.message === "string") {
+            gotError = true;
             setError(ev.data.message);
           }
         },
       });
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
+        gotError = true;
         setError(err instanceof Error ? err.message : "Stream error");
       }
     } finally {
@@ -240,9 +243,12 @@ export function ChatPanel({
       const fresh = await apiFetch<MessageItem[]>(`/conversations/${convId}/messages`).catch(
         () => null,
       );
+      let hasAssistantReply = false;
       if (fresh) {
         const lastIsAssistant = fresh.length > 0 && fresh[fresh.length - 1]?.role === "assistant";
+        hasAssistantReply = lastIsAssistant;
         if (!lastIsAssistant && acc.trim()) {
+          hasAssistantReply = true;
           setMessages([
             ...fresh,
             {
@@ -259,6 +265,7 @@ export function ChatPanel({
           setMessages(fresh);
         }
       } else if (acc.trim()) {
+        hasAssistantReply = true;
         setMessages((prev) => [
           ...prev,
           {
@@ -271,6 +278,11 @@ export function ChatPanel({
             created_at: new Date().toISOString(),
           },
         ]);
+      }
+      if (!ctrl.signal.aborted && !gotError && !acc.trim() && !hasAssistantReply) {
+        setError(
+          "Koneksi ke model upstream terputus atau timeout tanpa mengirim jawaban. Klik Coba lagi atau pilih model lain.",
+        );
       }
       onActivity();
     }
@@ -792,14 +804,35 @@ export function ChatPanel({
 
               {error && (
                 <div
-                  className="rounded-xl border px-4 py-3 text-sm"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs sm:text-sm"
                   style={{
                     background: "var(--danger-soft)",
                     borderColor: "var(--danger)",
                     color: "var(--danger)",
                   }}
                 >
-                  {error}
+                  <span className="flex-1">{error}</span>
+                  {!streaming && messages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runStream(`/conversations/${convId}/regenerate`, {
+                          model_id: selectedModel || undefined,
+                          effort,
+                          kb_collection_ids: selectedKb ? [selectedKb] : [],
+                          agent_mode: agentMode,
+                        })
+                      }
+                      className="shrink-0 rounded-lg border px-3 py-1 text-xs font-medium transition hover:opacity-85"
+                      style={{
+                        borderColor: "var(--danger)",
+                        background: "var(--surface)",
+                        color: "var(--ink)",
+                      }}
+                    >
+                      Coba lagi
+                    </button>
+                  )}
                 </div>
               )}
               <div ref={endRef} />

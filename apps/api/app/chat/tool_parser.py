@@ -89,6 +89,9 @@ class XmlToolStreamFilter:
 
         return buf
 
+    def has_buffered_content(self) -> bool:
+        return bool(self._pending or self.suppressed_chunks)
+
     def flush(self) -> tuple[str, str]:
         safe_tail = self._pending
         self._pending = ""

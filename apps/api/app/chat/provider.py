@@ -62,6 +62,8 @@ def _extract_error_detail(body: bytes) -> str:
             err = parsed.get("error")
             if isinstance(err, dict) and isinstance(err.get("message"), str):
                 return str(err["message"])[:220]
+            if isinstance(err, str) and err:
+                return err[:220]
             if isinstance(parsed.get("detail"), str):
                 return str(parsed["detail"])[:220]
     except json.JSONDecodeError:
@@ -111,7 +113,8 @@ class OpenAICompatibleProvider:
             attempts.append({**base_payload, "reasoning_effort": reasoning_effort})
         attempts.append(base_payload)
 
-        timeout = httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0)
+        # Bounded read timeout prevents dead upstream proxies from hanging forever.
+        timeout = httpx.Timeout(connect=20.0, read=65.0, write=30.0, pool=20.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 for idx, payload in enumerate(attempts):
@@ -147,18 +150,67 @@ class OpenAICompatibleProvider:
                                 message=f"Model upstream error ({resp.status_code}){suffix}"
                             )
                             return
+
+                        emitted_content = False
+                        saw_done = False
+                        non_sse_lines: list[str] = []
                         async for line in resp.aiter_lines():
-                            if not line.startswith("data:"):
+                            stripped = line.strip()
+                            if not stripped or stripped.startswith(":"):
                                 continue
-                            raw = line[5:].strip()
+                            if not stripped.startswith("data:"):
+                                if len(non_sse_lines) < 32:
+                                    non_sse_lines.append(stripped)
+                                continue
+                            raw = stripped[5:].strip()
                             if not raw:
                                 continue
                             if raw == "[DONE]":
+                                saw_done = True
                                 yield DoneEvent()
                                 return
                             for ev in _parse_chunk(raw):
+                                if isinstance(ev, ErrorEvent):
+                                    yield ev
+                                    return
+                                if isinstance(
+                                    ev, (DeltaEvent, ReasoningDeltaEvent, ToolCallDeltaEvent)
+                                ):
+                                    emitted_content = True
                                 yield ev
+
+                        # Handle non-SSE JSON body returned with HTTP 200 (some 3rd-party proxies).
+                        if not emitted_content and non_sse_lines:
+                            joined = "\n".join(non_sse_lines)
+                            parsed_events = _parse_chunk(joined)
+                            if parsed_events:
+                                for ev in parsed_events:
+                                    yield ev
+                                return
+                            err_detail = _extract_error_detail(joined.encode("utf-8"))
+                            err_msg = (
+                                f"Respons upstream tidak valid: {err_detail}"
+                                if err_detail
+                                else "Model upstream mengembalikan respons kosong."
+                            )
+                            yield ErrorEvent(message=err_msg)
+                            return
+
+                        if not emitted_content and not saw_done:
+                            yield ErrorEvent(
+                                message=(
+                                    f"Model '{model.display_name}' menutup koneksi tanpa mengirim "
+                                    "jawaban (kemungkinan timeout/rate-limit upstream)."
+                                )
+                            )
                         return
+        except httpx.ReadTimeout:
+            yield ErrorEvent(
+                message=(
+                    f"Timeout menunggu respons dari model '{model.display_name}' (>65 detik). "
+                    "Coba ulangi atau pilih model lain."
+                )
+            )
         except httpx.HTTPError as exc:
             yield ErrorEvent(message=f"Cannot reach model endpoint: {exc.__class__.__name__}")
 
@@ -168,10 +220,28 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return []
+    if not isinstance(data, dict):
+        return []
+
+    # Catch HTTP 200 in-stream JSON error payloads from 3rd-party OpenAI proxies.
+    err_obj = data.get("error")
+    if isinstance(err_obj, dict):
+        msg = str(err_obj.get("message") or err_obj.get("code") or "Upstream error")[:220]
+        return [ErrorEvent(message=f"Model upstream error: {msg}")]
+    if isinstance(err_obj, str) and err_obj.strip():
+        return [ErrorEvent(message=f"Model upstream error: {err_obj.strip()[:220]}")]
+
     events: list[StreamEvent] = []
     choices = data.get("choices") or []
-    if choices:
-        delta = choices[0].get("delta") or {}
+    if choices and isinstance(choices[0], dict):
+        first = choices[0]
+        raw_delta = first.get("delta")
+        raw_msg = first.get("message")
+        delta: dict[str, Any] = (
+            raw_delta
+            if isinstance(raw_delta, dict)
+            else (raw_msg if isinstance(raw_msg, dict) else {})
+        )
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
             events.append(ReasoningDeltaEvent(content=reasoning))

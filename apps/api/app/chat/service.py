@@ -543,6 +543,7 @@ async def generate_sse_reply(
             last_round_called_tools = False
             pending_calls: dict[int, dict[str, str]] = {}
             round_deltas: list[str] = []
+            round_reasoning: list[str] = []
             xml_filter = XmlToolStreamFilter() if tools else None
             has_xml_calls = False
 
@@ -552,6 +553,7 @@ async def generate_sse_reply(
             stream_failed_msg: str | None = None
             for cand_idx, cand_model in enumerate(stream_candidates):
                 stream_failed_msg = None
+                round_reasoning.clear()
                 if cand_idx > 0:
                     fallback_from = active_model.id
                     active_model = cand_model
@@ -578,6 +580,7 @@ async def generate_sse_reply(
                     reasoning_effort=effort,
                 ):
                     if isinstance(ev, ReasoningDeltaEvent):
+                        round_reasoning.append(ev.content)
                         yield format_sse("reasoning", {"content": ev.content})
                     elif isinstance(ev, DeltaEvent):
                         safe_out = xml_filter.feed(ev.content) if xml_filter else ev.content
@@ -613,6 +616,29 @@ async def generate_sse_reply(
                             completion_tokens = ev.completion_tokens
                         if ev.cached_tokens is not None and ev.cached_tokens > 0:
                             cached_tokens_final = ev.cached_tokens
+
+                # Detect silent empty upstream response (0 text, 0 tool calls, 0 XML).
+                if (
+                    stream_failed_msg is None
+                    and not round_deltas
+                    and not pending_calls
+                    and (xml_filter is None or not xml_filter.has_buffered_content())
+                ):
+                    if round_reasoning:
+                        # Preserve reasoning if model ran out of output tokens while thinking
+                        fallback_note = (
+                            "> *(Model berhenti saat proses berpikir sebelum menulis jawaban "
+                            "akhir. Coba naikkan Effort ke High atau klik Lanjutkan.)*\n\n"
+                            + "".join(round_reasoning)
+                        )
+                        round_deltas.append(fallback_note)
+                        chunks.append(fallback_note)
+                        yield format_sse("delta", {"content": fallback_note})
+                        break
+                    stream_failed_msg = (
+                        f"Model '{active_model.display_name}' tidak mengembalikan jawaban "
+                        "(timeout atau respons kosong dari upstream)."
+                    )
                 if stream_failed_msg is None:
                     break
                 # Only retry next fallback if nothing has been emitted yet
