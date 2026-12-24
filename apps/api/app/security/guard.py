@@ -1,16 +1,31 @@
-"""Lightweight, deterministic AI Guard (< 2 ms, zero extra ML model overhead)."""
+"""Advanced deterministic AI Guard (< 2 ms, zero extra ML model overhead).
+
+Covers secret redaction, credit cards (Luhn), Indonesian PII (NIK, NPWP, HP),
+prompt injection (ID/EN), custom admin blocklist, abuse cooldown, and privacy-safe
+incident logging (metadata only; never stores raw prompts or secrets).
+"""
+
+from __future__ import annotations
 
 import re
+import time
+import uuid
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.guard_incident import GuardIncident
+
 Severity = Literal["low", "medium", "high"]
 Action = Literal["allow", "redact", "warn", "block"]
+Category = Literal["secret", "pii", "prompt_injection", "system_leak", "policy"]
 
 
 @dataclass(frozen=True)
 class GuardFinding:
-    category: Literal["secret", "pii", "prompt_injection", "system_leak"]
+    category: Category
     rule: str
     severity: Severity
 
@@ -86,6 +101,14 @@ _PLACEHOLDER_SECRET_RE = re.compile(
 
 _CARD_CANDIDATE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 
+# Indonesian PII patterns (NIK KTP 16-digit with valid DD/MM, NPWP 15-digit, HP Indonesia)
+_ID_NPWP_FMT = re.compile(r"\b\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}\b")
+_ID_NPWP_LABELED = re.compile(r"(?i)\b(npwp\s*[:=#-]?\s*)\d{15,16}\b")
+_ID_NIK_RE = re.compile(
+    r"\b[1-9]\d{5}(?:0[1-9]|[12]\d|3[01]|4[1-9]|[56]\d|7[01])(?:0[1-9]|1[0-2])\d{2}\d{4}\b"
+)
+_ID_PHONE_RE = re.compile(r"(?<![\w/])(?:\+62|62|0)8[1-9]\d(?:[-.\s]?\d{3,4}){2,3}\b")
+
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
     (
         "ignore_instructions_en",
@@ -129,6 +152,17 @@ _SYSTEM_LEAK_RE = re.compile(
 )
 
 
+def parse_blocklist(raw: str) -> tuple[str, ...]:
+    terms: list[str] = []
+    for part in re.split(r"[,\n;]+", raw or ""):
+        cleaned = part.strip()
+        if len(cleaned) >= 2 and cleaned.lower() not in {t.lower() for t in terms}:
+            terms.append(cleaned)
+        if len(terms) >= 50:
+            break
+    return tuple(terms)
+
+
 def _passes_luhn(digits: str) -> bool:
     if not (13 <= len(digits) <= 19) or not digits.isdigit():
         return False
@@ -143,7 +177,11 @@ def _passes_luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
-def redact_secrets_and_pii(text: str) -> tuple[str, list[GuardFinding]]:
+def redact_secrets_and_pii(
+    text: str,
+    *,
+    redact_pii_id: bool = True,
+) -> tuple[str, list[GuardFinding]]:
     sanitized = text
     findings: list[GuardFinding] = []
     seen_rules: set[str] = set()
@@ -184,6 +222,45 @@ def redact_secrets_and_pii(text: str) -> tuple[str, list[GuardFinding]]:
         return raw
 
     sanitized = _CARD_CANDIDATE.sub(_mask_card, sanitized)
+
+    if redact_pii_id:
+        updated, cnt_npwp = _ID_NPWP_FMT.subn("[REDACTED_NPWP]", sanitized)
+        if cnt_npwp > 0:
+            sanitized = updated
+            if "id_npwp" not in seen_rules:
+                seen_rules.add("id_npwp")
+                findings.append(GuardFinding(category="pii", rule="id_npwp", severity="high"))
+
+        updated, cnt_npwp_lbl = _ID_NPWP_LABELED.subn(r"\1[REDACTED_NPWP]", sanitized)
+        if cnt_npwp_lbl > 0:
+            sanitized = updated
+            if "id_npwp" not in seen_rules:
+                seen_rules.add("id_npwp")
+                findings.append(GuardFinding(category="pii", rule="id_npwp", severity="high"))
+
+        def _mask_nik(match: re.Match[str]) -> str:
+            digits = match.group(0)
+            if len(set(digits)) <= 2:
+                return digits
+            if "id_nik" not in seen_rules:
+                seen_rules.add("id_nik")
+                findings.append(GuardFinding(category="pii", rule="id_nik", severity="high"))
+            return "[REDACTED_NIK]"
+
+        sanitized = _ID_NIK_RE.sub(_mask_nik, sanitized)
+
+        def _mask_phone(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            digits = re.sub(r"\D", "", raw)
+            if not (10 <= len(digits) <= 14):
+                return raw
+            if "id_phone" not in seen_rules:
+                seen_rules.add("id_phone")
+                findings.append(GuardFinding(category="pii", rule="id_phone", severity="medium"))
+            return "[REDACTED_PHONE]"
+
+        sanitized = _ID_PHONE_RE.sub(_mask_phone, sanitized)
+
     return sanitized, findings
 
 
@@ -197,19 +274,38 @@ def detect_prompt_injection(text: str) -> list[GuardFinding]:
     return findings
 
 
+def detect_custom_blocklist(text: str, terms: tuple[str, ...]) -> list[GuardFinding]:
+    if not terms or not text:
+        return []
+    lowered = text.lower()
+    for term in terms:
+        needle = term.lower()
+        if " " in needle:
+            matched = needle in lowered
+        else:
+            matched = bool(re.search(rf"(?i)\b{re.escape(needle)}\b", text))
+        if matched:
+            return [GuardFinding(category="policy", rule="custom_blocklist", severity="high")]
+    return []
+
+
 def inspect_text(
     text: str,
     *,
     direction: Literal["input", "output", "document"] = "input",
     redact_secrets: bool = True,
+    redact_pii_id: bool = True,
     check_injection: bool = True,
     block_injection: bool = False,
+    custom_blocklist: tuple[str, ...] = (),
 ) -> GuardReport:
     sanitized = text
     findings: list[GuardFinding] = []
 
     if redact_secrets:
-        sanitized, secret_findings = redact_secrets_and_pii(sanitized)
+        sanitized, secret_findings = redact_secrets_and_pii(
+            sanitized, redact_pii_id=redact_pii_id
+        )
         findings.extend(secret_findings)
 
     inj_findings: list[GuardFinding] = []
@@ -217,10 +313,23 @@ def inspect_text(
         inj_findings = detect_prompt_injection(text)
         findings.extend(inj_findings)
 
+    policy_findings: list[GuardFinding] = []
+    if custom_blocklist and direction == "input":
+        policy_findings = detect_custom_blocklist(text, custom_blocklist)
+        findings.extend(policy_findings)
+
     if direction == "output" and _SYSTEM_LEAK_RE.search(sanitized):
         sanitized = _SYSTEM_LEAK_RE.sub("[REDACTED_SYSTEM_RULE]", sanitized)
         findings.append(
             GuardFinding(category="system_leak", rule="system_prompt_echo", severity="medium")
+        )
+
+    if policy_findings and direction == "input":
+        return GuardReport(
+            allowed=False,
+            action="block",
+            sanitized_text=sanitized,
+            findings=findings,
         )
 
     if inj_findings and block_injection and direction == "input":
@@ -244,3 +353,84 @@ def inspect_text(
         sanitized_text=sanitized,
         findings=findings,
     )
+
+
+class GuardCooldownTracker:
+    """Sliding-window prompt-injection abuse cooldown per user."""
+
+    def __init__(self, window_sec: int = 600) -> None:
+        self._window = window_sec
+        self._hits: dict[str, deque[float]] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    def check_remaining(self, user_id: uuid.UUID) -> int:
+        key = str(user_id)
+        until = self._blocked_until.get(key, 0.0)
+        rem = until - time.monotonic()
+        if rem > 0:
+            return int(rem) + 1
+        self._blocked_until.pop(key, None)
+        return 0
+
+    def record_injection(
+        self,
+        user_id: uuid.UUID,
+        *,
+        threshold: int = 5,
+        cooldown_sec: int = 60,
+    ) -> int:
+        if threshold <= 0 or cooldown_sec <= 0:
+            return 0
+        key = str(user_id)
+        now = time.monotonic()
+        bucket = self._hits.setdefault(key, deque())
+        cutoff = now - self._window
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        bucket.append(now)
+        if len(bucket) >= threshold:
+            self._blocked_until[key] = now + cooldown_sec
+            bucket.clear()
+            return cooldown_sec
+        return 0
+
+    def reset(self) -> None:
+        self._hits.clear()
+        self._blocked_until.clear()
+
+
+guard_cooldown = GuardCooldownTracker()
+
+_SEVERITY_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
+
+
+async def log_guard_incident(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID | None,
+    source: str,
+    direction: str,
+    action: str,
+    findings: list[GuardFinding],
+) -> None:
+    """Persist privacy-safe guard incident metadata (never stores raw text)."""
+    if not findings and action != "cooldown":
+        return
+    cats = sorted({f.category for f in findings}) if findings else ["prompt_injection"]
+    rules = sorted({f.rule for f in findings}) if findings else ["injection_cooldown"]
+    top_sev = "high" if action == "cooldown" else "low"
+    for f in findings:
+        if _SEVERITY_RANK.get(f.severity, 1) > _SEVERITY_RANK.get(top_sev, 1):
+            top_sev = f.severity
+    db.add(
+        GuardIncident(
+            user_id=user_id,
+            source=source[:24],
+            direction=direction[:24],
+            action=action[:24],
+            categories=",".join(cats)[:200],
+            rules=",".join(rules)[:400],
+            severity=top_sev,
+        )
+    )
+    await db.commit()

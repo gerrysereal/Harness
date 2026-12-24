@@ -114,11 +114,41 @@ class AdminModelDiscoverResponse(BaseModel):
 
 class AdminGuardSettingsOut(BaseModel):
     redact_secrets: bool
+    redact_pii_id: bool = True
     injection_mode: Literal["off", "warn", "block"]
     output_filter: bool
+    custom_blocklist: str = ""
+    cooldown_threshold: int = 5
+    cooldown_sec: int = 60
 
 
 class AdminGuardSettingsUpdate(BaseModel):
     redact_secrets: bool | None = None
+    redact_pii_id: bool | None = None
     injection_mode: Literal["off", "warn", "block"] | None = None
     output_filter: bool | None = None
+    custom_blocklist: str | None = Field(default=None, max_length=2000)
+    cooldown_threshold: int | None = Field(default=None, ge=0, le=50)
+    cooldown_sec: int | None = Field(default=None, ge=10, le=3600)
+
+
+class GuardIncidentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    user_id: uuid.UUID | None
+    source: str
+    direction: str
+    action: str
+    categories: str
+    rules: str
+    severity: str
+    created_at: datetime
+
+
+class GuardIncidentSummaryOut(BaseModel):
+    total: int
+    blocked: int
+    redacted: int
+    warned: int
+    recent: list[GuardIncidentOut]

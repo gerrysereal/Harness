@@ -41,7 +41,14 @@ from app.db import get_session_factory
 from app.files.context import build_attached_file_context, load_attached_images
 from app.models import Conversation, Message, ModelConfig
 from app.models.user import utcnow
-from app.security.guard import GuardFinding, inspect_text
+from app.rag.engine import RagHit, search_knowledge_base
+from app.security.guard import (
+    GuardFinding,
+    guard_cooldown,
+    inspect_text,
+    log_guard_incident,
+    parse_blocklist,
+)
 from app.tools.mcp_client import McpToolBinding, load_allowed_mcp_tools
 from app.tools.runner import build_enabled_tool_schemas, execute_tool
 from app.tools.settings import get_guard_settings, get_optimizer_settings, get_tool_flags
@@ -186,36 +193,79 @@ async def generate_sse_reply(
     effort: str = "medium",
     route_decision: RouteDecision | None = None,
     fallback_models: list[ModelConfig] | None = None,
+    kb_collection_ids: list[str] | None = None,
 ) -> AsyncIterator[str]:
     settings = get_settings()
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
+    blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
     active_msgs = await load_active_messages(db, conv.id, user_id)
     guard_findings: list[GuardFinding] = []
     redacted_any = False
     turns: list[ChatTurn] = []
-    for m in active_msgs:
+    last_user_idx = max(
+        (i for i, msg in enumerate(active_msgs) if msg.role == "user"),
+        default=-1,
+    )
+    # Inspect the latest user message first so cooldown & blocking reflect the current turn
+    # and mark blocked messages inactive so they never poison subsequent turns in the chat.
+    if last_user_idx >= 0:
+        latest_m = active_msgs[last_user_idx]
+        latest_rep = inspect_text(
+            latest_m.content,
+            direction="input",
+            redact_secrets=guard_cfg.redact_secrets,
+            redact_pii_id=guard_cfg.redact_pii_id,
+            check_injection=guard_cfg.injection_mode != "off",
+            block_injection=guard_cfg.injection_mode == "block",
+            custom_blocklist=blocklist_terms,
+        )
+        if any(f.category == "prompt_injection" for f in latest_rep.findings):
+            guard_cooldown.record_injection(
+                user_id,
+                threshold=guard_cfg.cooldown_threshold,
+                cooldown_sec=guard_cfg.cooldown_sec,
+            )
+        if not latest_rep.allowed:
+            latest_m.is_active = False
+            await log_guard_incident(
+                db,
+                user_id=user_id,
+                source="web",
+                direction="input",
+                action="block",
+                findings=latest_rep.findings,
+            )
+            reason = (
+                "konten diblokir kebijakan blocklist admin"
+                if any(f.category == "policy" for f in latest_rep.findings)
+                else "prompt injection terdeteksi"
+            )
+            yield format_sse(
+                "guard",
+                {"action": "block", "findings": [f.to_dict() for f in latest_rep.findings]},
+            )
+            yield format_sse(
+                "error",
+                {"message": f"Blocked by AI Guard: {reason}."},
+            )
+            return
+
+    for idx, m in enumerate(active_msgs):
         if m.role == "user":
             rep = inspect_text(
                 m.content,
                 direction="input",
                 redact_secrets=guard_cfg.redact_secrets,
+                redact_pii_id=guard_cfg.redact_pii_id,
                 check_injection=guard_cfg.injection_mode != "off",
-                block_injection=guard_cfg.injection_mode == "block",
+                block_injection=False,
+                custom_blocklist=(),
             )
-            if not rep.allowed:
-                yield format_sse(
-                    "guard",
-                    {"action": "block", "findings": [f.to_dict() for f in rep.findings]},
-                )
-                yield format_sse(
-                    "error",
-                    {"message": "Blocked by AI Guard: prompt injection detected."},
-                )
-                return
             if rep.sanitized_text != m.content:
                 redacted_any = True
-            guard_findings.extend(rep.findings)
+            if idx == last_user_idx:
+                guard_findings.extend(rep.findings)
             turns.append(ChatTurn(role=m.role, content=rep.sanitized_text))
         else:
             turns.append(ChatTurn(role=m.role, content=m.content))
@@ -233,6 +283,7 @@ async def generate_sse_reply(
             file_context,
             direction="document",
             redact_secrets=guard_cfg.redact_secrets,
+            redact_pii_id=guard_cfg.redact_pii_id,
             check_injection=guard_cfg.injection_mode != "off",
             block_injection=False,
         )
@@ -243,6 +294,39 @@ async def generate_sse_reply(
             ChatTurn(role="user", content=f"Berkas terlampir:\n{doc_rep.sanitized_text}"),
             *turns,
         ]
+
+    rag_hits: list[RagHit] = []
+    if kb_collection_ids:
+        raw_query = next((t.content for t in reversed(turns) if t.role == "user"), "")
+        parsed_col_ids: list[uuid.UUID] | None = None
+        if "all" not in kb_collection_ids:
+            parsed_col_ids = []
+            for raw_cid in kb_collection_ids:
+                try:
+                    parsed_col_ids.append(uuid.UUID(raw_cid))
+                except ValueError:
+                    continue
+        if "all" in kb_collection_ids or parsed_col_ids:
+            rag_ctx, rag_hits = await search_knowledge_base(
+                db,
+                user_id,
+                raw_query,
+                collection_ids=parsed_col_ids,
+                top_k=4,
+                max_tokens=min(1600, int(usable_budget * 0.35)),
+            )
+            if rag_ctx:
+                turns = [ChatTurn(role="user", content=rag_ctx), *turns]
+
+    if guard_findings:
+        await log_guard_incident(
+            db,
+            user_id=user_id,
+            source="web",
+            direction="input",
+            action="redact" if redacted_any else "warn",
+            findings=guard_findings,
+        )
 
     tokens_saved = 0
     if opt_cfg.compress_context:
@@ -310,6 +394,7 @@ async def generate_sse_reply(
         opt_cfg.response_cache
         and not seen_files
         and not attached_images
+        and not rag_hits
         and model.temperature <= 0.4
     )
     cache_key = (
@@ -432,6 +517,8 @@ async def generate_sse_reply(
         )
         if seen_files:
             yield format_sse("context_files", {"files": [s.to_dict() for s in seen_files]})
+        if rag_hits:
+            yield format_sse("rag_sources", {"sources": [h.to_dict() for h in rag_hits]})
         if guard_findings:
             yield format_sse(
                 "guard",
@@ -658,6 +745,7 @@ async def generate_sse_reply(
                 full_text,
                 direction="output",
                 redact_secrets=guard_cfg.redact_secrets,
+                redact_pii_id=guard_cfg.redact_pii_id,
                 check_injection=False,
             )
             full_text = out_rep.sanitized_text

@@ -10,6 +10,7 @@ from app.capacity.queue import model_queue
 from app.chat.optimizer import response_cache, semantic_cache, tool_result_cache
 from app.db import Base, get_db
 from app.main import create_app
+from app.security.guard import guard_cooldown
 from app.security.rate_limit import auth_limiter
 
 
@@ -41,6 +42,7 @@ async def client(
     response_cache.clear()
     semantic_cache.clear()
     tool_result_cache.clear()
+    guard_cooldown.reset()
     test_app = create_app()
 
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:

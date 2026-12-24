@@ -15,6 +15,7 @@ import {
 import { ApiError, AuthResponse, ConversationItem, UserPublic, apiFetch } from "@/lib/api";
 import { ModelPublic } from "@/lib/chat";
 import { Locale, getMessages } from "@/lib/i18n";
+import { KbCollection } from "@/lib/kb";
 import { ThemeMode, applyTheme, readInitialTheme } from "@/lib/theme";
 
 export function WorkspaceShell() {
@@ -22,6 +23,7 @@ export function WorkspaceShell() {
   const [csrf, setCsrf] = useState("");
   const [convs, setConvs] = useState<ConversationItem[]>([]);
   const [models, setModels] = useState<ModelPublic[]>([]);
+  const [kbCollections, setKbCollections] = useState<KbCollection[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [query, setQuery] = useState("");
@@ -54,13 +56,15 @@ export function WorkspaceShell() {
         setUser(me.user);
         setCsrf(me.csrf_token);
         setLocale(me.user.locale);
-        const [list, modelList] = await Promise.all([
+        const [list, modelList, kbList] = await Promise.all([
           apiFetch<ConversationItem[]>("/conversations"),
           apiFetch<ModelPublic[]>("/models"),
+          apiFetch<KbCollection[]>("/kb/collections").catch(() => []),
         ]);
         if (!mounted) return;
         setConvs(list);
         setModels(modelList);
+        setKbCollections(kbList);
         if (modelList[0]) setSelectedModel(modelList[0].id);
         if (list[0]) {
           setActiveId(list[0].id);
@@ -321,6 +325,13 @@ export function WorkspaceShell() {
               >
                 API Saya
               </Link>
+              <Link
+                href="/kb"
+                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Knowledge Base
+              </Link>
               {user.role === "admin" && (
                 <Link
                   href="/admin"
@@ -361,6 +372,7 @@ export function WorkspaceShell() {
             convTitle={activeConv?.title ?? t.newChat}
             csrf={csrf}
             models={models}
+            kbCollections={kbCollections}
             selectedModel={selectedModel}
             onSelectModel={setSelectedModel}
             onActivity={() => void loadConvs(query)}

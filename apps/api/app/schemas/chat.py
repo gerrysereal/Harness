@@ -22,14 +22,17 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     model_id: str | None = Field(default=None, max_length=120)
     effort: EffortLevel = "medium"
+    kb_collection_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class RegenerateRequest(BaseModel):
     model_id: str | None = Field(default=None, max_length=120)
     effort: EffortLevel = "medium"
+    kb_collection_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class EditMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     model_id: str | None = Field(default=None, max_length=120)
     effort: EffortLevel = "medium"
+    kb_collection_ids: list[str] = Field(default_factory=list, max_length=20)

@@ -16,6 +16,7 @@ import {
   AdminToolFlags,
   AdminUsage,
   AdminUser,
+  GuardIncidentSummary,
 } from "@/lib/admin";
 import { AuthResponse, apiFetch } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
@@ -63,9 +64,15 @@ export function AdminView() {
   });
   const [guard, setGuard] = useState<AdminGuardSettings>({
     redact_secrets: true,
+    redact_pii_id: true,
     injection_mode: "warn",
     output_filter: true,
+    custom_blocklist: "",
+    cooldown_threshold: 5,
+    cooldown_sec: 60,
   });
+  const [blocklistDraft, setBlocklistDraft] = useState("");
+  const [incidents, setIncidents] = useState<GuardIncidentSummary | null>(null);
   const [usage, setUsage] = useState<AdminUsage | null>(null);
   const [mId, setMId] = useState("");
   const [mName, setMName] = useState("");
@@ -86,13 +93,14 @@ export function AdminView() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [p, u, m, g, tf, gs, mc, opt, rt] = await Promise.all([
+    const [p, u, m, g, tf, gs, inc, mc, opt, rt] = await Promise.all([
       apiFetch<AdminProvider[]>("/admin/providers"),
       apiFetch<AdminUser[]>("/admin/users"),
       apiFetch<AdminModel[]>("/admin/models"),
       apiFetch<AdminUsage>("/admin/usage"),
       apiFetch<AdminToolFlags>("/admin/tools"),
       apiFetch<AdminGuardSettings>("/admin/guard"),
+      apiFetch<GuardIncidentSummary>("/admin/guard/incidents"),
       apiFetch<AdminMcpServer[]>("/admin/mcp-servers"),
       apiFetch<AdminOptimizerSettings>("/admin/optimizer"),
       apiFetch<AdminRouterSettings>("/admin/router"),
@@ -103,6 +111,8 @@ export function AdminView() {
     setUsage(g);
     setTools(tf);
     setGuard(gs);
+    setBlocklistDraft(gs.custom_blocklist);
+    setIncidents(inc);
     setMcpServers(mc);
     setOptimizer(opt);
     setRouterCfg(rt);
@@ -719,13 +729,13 @@ export function AdminView() {
             style={{ background: "var(--surface)", borderColor: "var(--border)" }}
           >
             <div>
-              <h2 className="text-sm font-semibold">Lightweight AI Guard</h2>
+              <h2 className="text-sm font-semibold">Advanced AI Guard</h2>
               <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
-                Berlaku otomatis untuk chat web, `/v1/chat/completions`, dan API mandiri `POST /v1/guard/check`.
+                Berlaku otomatis untuk chat web, `/v1/chat/completions`, Knowledge Base, dan API mandiri `POST /v1/guard/check`.
               </p>
             </div>
             <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
-              <span className="font-medium">Sensor rahasia & PII (API key, JWT, private key, kartu)</span>
+              <span className="font-medium">Sensor rahasia &amp; kartu (API key, JWT, private key, Luhn card)</span>
               <button
                 type="button"
                 onClick={() => void onUpdateGuard({ redact_secrets: !guard.redact_secrets })}
@@ -736,7 +746,18 @@ export function AdminView() {
               </button>
             </div>
             <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
-              <span className="font-medium">Deteksi Prompt Injection (ID & EN)</span>
+              <span className="font-medium">Sensor PII Indonesia (NIK KTP 16 digit, NPWP, Nomor HP)</span>
+              <button
+                type="button"
+                onClick={() => void onUpdateGuard({ redact_pii_id: !guard.redact_pii_id })}
+                className="rounded-lg border px-3 py-1 font-medium"
+                style={{ borderColor: "var(--border)", color: guard.redact_pii_id ? "var(--ok)" : "var(--ink-muted)" }}
+              >
+                {guard.redact_pii_id ? "ON" : "OFF"}
+              </button>
+            </div>
+            <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <span className="font-medium">Deteksi Prompt Injection (ID &amp; EN)</span>
               <select
                 value={guard.injection_mode}
                 onChange={(e) =>
@@ -753,7 +774,7 @@ export function AdminView() {
               </select>
             </div>
             <div className="flex items-center justify-between border-t pt-3" style={{ borderColor: "var(--border)" }}>
-              <span className="font-medium">Filter Output (cegah bocornya secret & system prompt)</span>
+              <span className="font-medium">Filter Output (cegah bocornya secret &amp; system prompt)</span>
               <button
                 type="button"
                 onClick={() => void onUpdateGuard({ output_filter: !guard.output_filter })}
@@ -763,7 +784,129 @@ export function AdminView() {
                 {guard.output_filter ? "ON" : "OFF"}
               </button>
             </div>
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <span className="font-medium">Cooldown Prompt Injection Berulang (0 = nonaktif)</span>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1" style={{ color: "var(--ink-muted)" }}>
+                  <span>Batas</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    defaultValue={guard.cooldown_threshold}
+                    onBlur={(e) => {
+                      const val = Number(e.target.value);
+                      if (!Number.isNaN(val) && val !== guard.cooldown_threshold) {
+                        void onUpdateGuard({ cooldown_threshold: val });
+                      }
+                    }}
+                    className="w-16 rounded-lg border px-2 py-1 font-mono"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1" style={{ color: "var(--ink-muted)" }}>
+                  <span>Durasi (dtk)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={3600}
+                    defaultValue={guard.cooldown_sec}
+                    onBlur={(e) => {
+                      const val = Number(e.target.value);
+                      if (!Number.isNaN(val) && val >= 10 && val !== guard.cooldown_sec) {
+                        void onUpdateGuard({ cooldown_sec: val });
+                      }
+                    }}
+                    className="w-20 rounded-lg border px-2 py-1 font-mono"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="space-y-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+              <span className="block font-medium">
+                Custom Blocklist (kata/frasa terlarang, pisahkan koma atau baris baru)
+              </span>
+              <textarea
+                rows={2}
+                value={blocklistDraft}
+                onChange={(e) => setBlocklistDraft(e.target.value)}
+                placeholder="mis. rahasia_perusahaan, kode_internal_xyz"
+                className="w-full rounded-xl border px-3 py-2 font-mono outline-none focus:border-[var(--accent)]"
+                style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+              />
+              <button
+                type="button"
+                onClick={() => void onUpdateGuard({ custom_blocklist: blocklistDraft })}
+                className="rounded-xl px-4 py-1.5 font-semibold transition hover:opacity-90"
+                style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+              >
+                Simpan Blocklist
+              </button>
+            </div>
           </section>
+
+          {incidents && (
+            <section
+              className="space-y-3 rounded-2xl border p-5 text-xs"
+              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              <div>
+                <h2 className="text-sm font-semibold">Log Insiden AI Guard (Metadata Saja — Privasi Terjaga)</h2>
+                <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
+                  Mencatat kategori &amp; aturan terpicu tanpa pernah menyimpan isi prompt atau rahasia mentah.
+                </p>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-4">
+                {[
+                  ["Total Insiden", String(incidents.total)],
+                  ["Diblokir / Cooldown", String(incidents.blocked)],
+                  ["Disensor (Redact)", String(incidents.redacted)],
+                  ["Peringatan (Warn)", String(incidents.warned)],
+                ].map(([label, val]) => (
+                  <div
+                    key={label}
+                    className="rounded-xl border px-3 py-2"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                  >
+                    <p className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{label}</p>
+                    <p className="mt-0.5 font-mono text-sm font-semibold">{val}</p>
+                  </div>
+                ))}
+              </div>
+              {incidents.recent.length > 0 && (
+                <ul className="divide-y" style={{ borderColor: "var(--border)" }}>
+                  {incidents.recent.slice(0, 15).map((inc) => (
+                    <li key={inc.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                      <div className="flex flex-wrap items-center gap-2 font-mono">
+                        <span
+                          className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                          style={{
+                            background: inc.action === "block" || inc.action === "cooldown"
+                              ? "var(--danger-soft)"
+                              : "var(--surface-muted)",
+                            color: inc.action === "block" || inc.action === "cooldown"
+                              ? "var(--danger)"
+                              : "var(--accent)",
+                          }}
+                        >
+                          {inc.action}
+                        </span>
+                        <span>{inc.rules}</span>
+                        <span style={{ color: "var(--ink-muted)" }}>({inc.source}/{inc.direction})</span>
+                      </div>
+                      <span style={{ color: "var(--ink-muted)" }}>
+                        {new Date(inc.created_at).toLocaleString()}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
         </div>
       )}
 

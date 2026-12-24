@@ -11,7 +11,7 @@ from app.capacity.limits import (
     get_today_tokens_used,
 )
 from app.db import get_db
-from app.models import ModelConfig, UsageLog, User
+from app.models import GuardIncident, ModelConfig, UsageLog, User
 from app.routes.my_models import BatchAddUserModelsRequest, detect_model_group
 from app.schemas.admin import (
     AdminGuardSettingsOut,
@@ -26,6 +26,8 @@ from app.schemas.admin import (
     AdminUsageSummary,
     AdminUserOut,
     AdminUserUpdate,
+    GuardIncidentOut,
+    GuardIncidentSummaryOut,
 )
 from app.schemas.usage import ModelUsageSummary, UsageLogOut
 from app.security.crypto import encrypt_secret
@@ -393,8 +395,12 @@ async def admin_get_guard(
     gs = await get_guard_settings(db)
     return AdminGuardSettingsOut(
         redact_secrets=gs.redact_secrets,
+        redact_pii_id=gs.redact_pii_id,
         injection_mode=gs.injection_mode,
         output_filter=gs.output_filter,
+        custom_blocklist=gs.custom_blocklist,
+        cooldown_threshold=gs.cooldown_threshold,
+        cooldown_sec=gs.cooldown_sec,
     )
 
 
@@ -407,11 +413,65 @@ async def admin_update_guard(
     gs = await update_guard_settings(
         db,
         redact_secrets=payload.redact_secrets,
+        redact_pii_id=payload.redact_pii_id,
         injection_mode=payload.injection_mode,
         output_filter=payload.output_filter,
+        custom_blocklist=payload.custom_blocklist,
+        cooldown_threshold=payload.cooldown_threshold,
+        cooldown_sec=payload.cooldown_sec,
     )
     return AdminGuardSettingsOut(
         redact_secrets=gs.redact_secrets,
+        redact_pii_id=gs.redact_pii_id,
         injection_mode=gs.injection_mode,
         output_filter=gs.output_filter,
+        custom_blocklist=gs.custom_blocklist,
+        cooldown_threshold=gs.cooldown_threshold,
+        cooldown_sec=gs.cooldown_sec,
+    )
+
+
+@router.get("/guard/incidents", response_model=GuardIncidentSummaryOut)
+async def admin_guard_incidents(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> GuardIncidentSummaryOut:
+    total = int((await db.scalar(select(func.count(GuardIncident.id)))) or 0)
+    blocked = int(
+        (
+            await db.scalar(
+                select(func.count(GuardIncident.id)).where(
+                    GuardIncident.action.in_(("block", "cooldown"))
+                )
+            )
+        )
+        or 0
+    )
+    redacted = int(
+        (
+            await db.scalar(
+                select(func.count(GuardIncident.id)).where(GuardIncident.action == "redact")
+            )
+        )
+        or 0
+    )
+    warned = int(
+        (
+            await db.scalar(
+                select(func.count(GuardIncident.id)).where(GuardIncident.action == "warn")
+            )
+        )
+        or 0
+    )
+    recent = (
+        await db.scalars(
+            select(GuardIncident).order_by(GuardIncident.created_at.desc()).limit(50)
+        )
+    ).all()
+    return GuardIncidentSummaryOut(
+        total=total,
+        blocked=blocked,
+        redacted=redacted,
+        warned=warned,
+        recent=[GuardIncidentOut.model_validate(r) for r in recent],
     )

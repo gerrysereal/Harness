@@ -12,9 +12,21 @@ KEY_WEB_SEARCH = "tool_web_search_enabled"
 ALL_TOOL_KEYS = (KEY_CALCULATOR, KEY_WEB_FETCH, KEY_WEB_SEARCH)
 
 KEY_GUARD_REDACT = "guard_redact_secrets"
+KEY_GUARD_PII_ID = "guard_redact_pii_id"
 KEY_GUARD_INJECTION = "guard_injection_mode"
 KEY_GUARD_OUTPUT = "guard_output_filter"
-ALL_GUARD_KEYS = (KEY_GUARD_REDACT, KEY_GUARD_INJECTION, KEY_GUARD_OUTPUT)
+KEY_GUARD_BLOCKLIST = "guard_custom_blocklist"
+KEY_GUARD_COOLDOWN_THRESHOLD = "guard_cooldown_threshold"
+KEY_GUARD_COOLDOWN_SEC = "guard_cooldown_sec"
+ALL_GUARD_KEYS = (
+    KEY_GUARD_REDACT,
+    KEY_GUARD_PII_ID,
+    KEY_GUARD_INJECTION,
+    KEY_GUARD_OUTPUT,
+    KEY_GUARD_BLOCKLIST,
+    KEY_GUARD_COOLDOWN_THRESHOLD,
+    KEY_GUARD_COOLDOWN_SEC,
+)
 
 KEY_OPT_COMPRESS = "opt_compress_context"
 KEY_OPT_CACHE = "opt_response_cache"
@@ -44,8 +56,12 @@ class OptimizerSettings:
 @dataclass(frozen=True)
 class GuardSettings:
     redact_secrets: bool = True
+    redact_pii_id: bool = True
     injection_mode: InjectionMode = "warn"
     output_filter: bool = True
+    custom_blocklist: str = ""
+    cooldown_threshold: int = 5
+    cooldown_sec: int = 60
 
 
 @dataclass(frozen=True)
@@ -96,15 +112,27 @@ async def get_guard_settings(db: AsyncSession) -> GuardSettings:
     rows = (
         await db.scalars(select(AppSetting).where(AppSetting.key.in_(ALL_GUARD_KEYS)))
     ).all()
-    mapping = {r.key: r.value.lower() for r in rows}
-    raw_mode = mapping.get(KEY_GUARD_INJECTION, "warn")
+    raw_map = {r.key: r.value for r in rows}
+    raw_mode = raw_map.get(KEY_GUARD_INJECTION, "warn").strip().lower()
     mode: InjectionMode = (
         raw_mode if raw_mode in ("off", "warn", "block") else "warn"  # type: ignore[assignment]
     )
+    try:
+        cd_thresh = max(0, min(50, int(raw_map.get(KEY_GUARD_COOLDOWN_THRESHOLD, "5"))))
+    except ValueError:
+        cd_thresh = 5
+    try:
+        cd_sec = max(10, min(3600, int(raw_map.get(KEY_GUARD_COOLDOWN_SEC, "60"))))
+    except ValueError:
+        cd_sec = 60
     return GuardSettings(
-        redact_secrets=mapping.get(KEY_GUARD_REDACT, "true") == "true",
+        redact_secrets=raw_map.get(KEY_GUARD_REDACT, "true").strip().lower() == "true",
+        redact_pii_id=raw_map.get(KEY_GUARD_PII_ID, "true").strip().lower() == "true",
         injection_mode=mode,
-        output_filter=mapping.get(KEY_GUARD_OUTPUT, "true") == "true",
+        output_filter=raw_map.get(KEY_GUARD_OUTPUT, "true").strip().lower() == "true",
+        custom_blocklist=raw_map.get(KEY_GUARD_BLOCKLIST, ""),
+        cooldown_threshold=cd_thresh,
+        cooldown_sec=cd_sec,
     )
 
 
@@ -112,16 +140,30 @@ async def update_guard_settings(
     db: AsyncSession,
     *,
     redact_secrets: bool | None = None,
+    redact_pii_id: bool | None = None,
     injection_mode: InjectionMode | None = None,
     output_filter: bool | None = None,
+    custom_blocklist: str | None = None,
+    cooldown_threshold: int | None = None,
+    cooldown_sec: int | None = None,
 ) -> GuardSettings:
     updates: dict[str, str | None] = {
         KEY_GUARD_REDACT: (
             None if redact_secrets is None else ("true" if redact_secrets else "false")
         ),
+        KEY_GUARD_PII_ID: (
+            None if redact_pii_id is None else ("true" if redact_pii_id else "false")
+        ),
         KEY_GUARD_INJECTION: injection_mode,
         KEY_GUARD_OUTPUT: (
             None if output_filter is None else ("true" if output_filter else "false")
+        ),
+        KEY_GUARD_BLOCKLIST: None if custom_blocklist is None else custom_blocklist.strip()[:2000],
+        KEY_GUARD_COOLDOWN_THRESHOLD: (
+            None if cooldown_threshold is None else str(max(0, min(50, cooldown_threshold)))
+        ),
+        KEY_GUARD_COOLDOWN_SEC: (
+            None if cooldown_sec is None else str(max(10, min(3600, cooldown_sec)))
         ),
     }
     for key, val in updates.items():

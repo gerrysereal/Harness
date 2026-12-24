@@ -7,6 +7,7 @@ import { apiFetch } from "@/lib/api";
 import { ModelPublic } from "@/lib/chat";
 import { FileItem, uploadFileMultipart } from "@/lib/files";
 import { Messages } from "@/lib/i18n";
+import { KbCollection } from "@/lib/kb";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -34,6 +35,9 @@ interface ChatComposerProps {
   onSelectModel: (id: string) => void;
   effort: EffortLevel;
   onSelectEffort: (effort: EffortLevel) => void;
+  kbCollections: KbCollection[];
+  selectedKb: string;
+  onSelectKb: (val: string) => void;
   attachedFiles: FileItem[];
   onFilesChanged: () => void;
   t: Messages;
@@ -52,6 +56,9 @@ export function ChatComposer({
   onSelectModel,
   effort,
   onSelectEffort,
+  kbCollections,
+  selectedKb,
+  onSelectKb,
   attachedFiles,
   onFilesChanged,
   t,
@@ -262,6 +269,29 @@ export function ChatComposer({
               </button>
             ))}
           </div>
+
+          {kbCollections.length > 0 && (
+            <select
+              value={selectedKb}
+              onChange={(e) => onSelectKb(e.target.value)}
+              disabled={streaming}
+              title="Gunakan Knowledge Base (RAG) untuk menjawab dari dokumen tersimpan"
+              className="rounded-full border px-3 py-1.5 text-xs font-medium outline-none transition"
+              style={{
+                background: selectedKb ? "var(--accent-soft)" : "var(--surface-muted)",
+                borderColor: selectedKb ? "var(--accent)" : "var(--border)",
+                color: selectedKb ? "var(--accent)" : "var(--ink-muted)",
+              }}
+            >
+              <option value="">KB: Off</option>
+              <option value="all">KB: Semua Koleksi</option>
+              {kbCollections.map((c) => (
+                <option key={c.id} value={c.id}>
+                  KB: {c.name} ({c.doc_count})
+                </option>
+              ))}
+            </select>
+          )}
 
           <label
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"

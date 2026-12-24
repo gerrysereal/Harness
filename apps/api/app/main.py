@@ -23,6 +23,7 @@ from app.routes.conversations import router as conversations_router
 from app.routes.files import router as files_router
 from app.routes.guard import router as guard_router
 from app.routes.health import router as health_router
+from app.routes.kb import router as kb_router
 from app.routes.messages import router as messages_router
 from app.routes.models import router as models_router
 from app.routes.my_models import router as my_models_router
@@ -153,6 +154,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_providers_router)
     app.include_router(openai_v1_router)
     app.include_router(guard_router)
+    app.include_router(kb_router)
     return app
 
 

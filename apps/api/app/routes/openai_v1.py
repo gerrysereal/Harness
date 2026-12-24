@@ -27,7 +27,12 @@ from app.db import get_db
 from app.models import ModelConfig, User
 from app.schemas.openai_v1 import OpenAIChatRequest
 from app.security.api_keys import get_api_key_user
-from app.security.guard import inspect_text
+from app.security.guard import (
+    guard_cooldown,
+    inspect_text,
+    log_guard_incident,
+    parse_blocklist,
+)
 from app.tools.settings import get_guard_settings, get_optimizer_settings
 
 router = APIRouter(prefix="/v1", tags=["openai-v1"])
@@ -110,6 +115,20 @@ async def v1_chat_completions(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
     await enforce_user_capacity(db, user)
+    cd_rem = guard_cooldown.check_remaining(user.id)
+    if cd_rem > 0:
+        await log_guard_incident(
+            db,
+            user_id=user.id,
+            source="api",
+            direction="input",
+            action="cooldown",
+            findings=[],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"AI Guard cooldown active ({cd_rem}s remaining)",
+        )
     last_user_msg = next(
         (m.content for m in reversed(payload.messages) if m.role == "user"), ""
     )
@@ -123,6 +142,7 @@ async def v1_chat_completions(
     )
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
+    blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
     raw_turns, prompt_est, tokens_saved = _build_turns(
         payload, model, compress=opt_cfg.compress_context
     )
@@ -133,13 +153,38 @@ async def v1_chat_completions(
                 t.content,
                 direction="input",
                 redact_secrets=guard_cfg.redact_secrets,
+                redact_pii_id=guard_cfg.redact_pii_id,
                 check_injection=guard_cfg.injection_mode != "off",
                 block_injection=guard_cfg.injection_mode == "block",
+                custom_blocklist=blocklist_terms,
             )
+            if any(f.category == "prompt_injection" for f in rep.findings):
+                guard_cooldown.record_injection(
+                    user.id,
+                    threshold=guard_cfg.cooldown_threshold,
+                    cooldown_sec=guard_cfg.cooldown_sec,
+                )
             if not rep.allowed:
+                await log_guard_incident(
+                    db,
+                    user_id=user.id,
+                    source="api",
+                    direction="input",
+                    action="block",
+                    findings=rep.findings,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Blocked by AI Guard: prompt injection detected",
+                    detail="Blocked by AI Guard policy",
+                )
+            if rep.findings:
+                await log_guard_incident(
+                    db,
+                    user_id=user.id,
+                    source="api",
+                    direction="input",
+                    action=rep.action,
+                    findings=rep.findings,
                 )
             turns.append(ChatTurn(role=t.role, content=rep.sanitized_text))
         else:
@@ -426,6 +471,7 @@ async def v1_chat_completions(
             content,
             direction="output",
             redact_secrets=guard_cfg.redact_secrets,
+            redact_pii_id=guard_cfg.redact_pii_id,
             check_injection=False,
         ).sanitized_text
     final_out = (

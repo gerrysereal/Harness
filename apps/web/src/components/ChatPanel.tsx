@@ -17,12 +17,14 @@ import { apiFetch } from "@/lib/api";
 import { ChatMeta, MessageItem, ModelPublic, streamSsePost } from "@/lib/chat";
 import { FileItem, SeenFileRecord } from "@/lib/files";
 import { Messages } from "@/lib/i18n";
+import { KbCollection, KbSearchHit } from "@/lib/kb";
 
 interface ChatPanelProps {
   convId: string;
   convTitle: string;
   csrf: string;
   models: ModelPublic[];
+  kbCollections: KbCollection[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
   onActivity: () => void;
@@ -35,6 +37,7 @@ export function ChatPanel({
   convTitle,
   csrf,
   models,
+  kbCollections,
   selectedModel,
   onSelectModel,
   onActivity,
@@ -53,6 +56,8 @@ export function ChatPanel({
   const [queuePos, setQueuePos] = useState<number>(0);
   const [attachedFiles, setAttachedFiles] = useState<FileItem[]>([]);
   const [seenFiles, setSeenFiles] = useState<SeenFileRecord[]>([]);
+  const [ragSources, setRagSources] = useState<KbSearchHit[]>([]);
+  const [selectedKb, setSelectedKb] = useState<string>("");
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [usedTools, setUsedTools] = useState<Array<{ server: string; tool: string }>>([]);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
@@ -83,6 +88,7 @@ export function ChatPanel({
     setError(null);
     setMeta(null);
     setSeenFiles([]);
+    setRagSources([]);
     setUsedTools([]);
     setGuardNotice(null);
     setReasoningText("");
@@ -123,6 +129,7 @@ export function ChatPanel({
     setActiveTool(null);
     setUsedTools([]);
     setSeenFiles([]);
+    setRagSources([]);
     setGuardNotice(null);
     setError(null);
     let acc = "";
@@ -160,6 +167,8 @@ export function ChatPanel({
             );
           } else if (ev.event === "context_files" && Array.isArray(ev.data.files)) {
             setSeenFiles(ev.data.files as SeenFileRecord[]);
+          } else if (ev.event === "rag_sources" && Array.isArray(ev.data.sources)) {
+            setRagSources(ev.data.sources as KbSearchHit[]);
           } else if (ev.event === "guard" && Array.isArray(ev.data.findings)) {
             const rules = (ev.data.findings as Array<{ rule?: string }>)
               .map((f) => f.rule)
@@ -267,6 +276,7 @@ export function ChatPanel({
       content: text,
       model_id: selectedModel || undefined,
       effort,
+      kb_collection_ids: selectedKb ? [selectedKb] : [],
     });
   }
 
@@ -290,6 +300,9 @@ export function ChatPanel({
       onSelectModel={onSelectModel}
       effort={effort}
       onSelectEffort={onSelectEffort}
+      kbCollections={kbCollections}
+      selectedKb={selectedKb}
+      onSelectKb={setSelectedKb}
       attachedFiles={attachedFiles}
       onFilesChanged={() => void loadFiles()}
       t={t}
@@ -433,6 +446,35 @@ export function ChatPanel({
           <div className="flex-1 overflow-y-auto px-4 pb-8 pt-6">
             <div className="mx-auto max-w-3xl space-y-6">
               <ContextSeenCard records={seenFiles} t={t} />
+              {ragSources.length > 0 && (
+                <details
+                  className="rounded-xl border px-3.5 py-2.5 text-xs"
+                  style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+                >
+                  <summary className="cursor-pointer font-medium" style={{ color: "var(--accent)" }}>
+                    Sitasi Knowledge Base ({ragSources.length} sumber terverifikasi)
+                  </summary>
+                  <ul className="mt-2 space-y-1.5">
+                    {ragSources.map((src) => (
+                      <li
+                        key={`${src.citation}:${src.document_id}:${src.chunk_index}`}
+                        className="rounded-lg border px-2.5 py-1.5"
+                        style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                          <span style={{ color: "var(--accent)" }}>
+                            [{src.citation}] {src.document_title} ({src.collection_name} #{src.chunk_index})
+                          </span>
+                          <span style={{ color: "var(--ok)" }}>{Math.round(src.score * 100)}%</span>
+                        </div>
+                        <p className="mt-0.5 line-clamp-2" style={{ color: "var(--ink-muted)" }}>
+                          {src.preview}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               {usedTools.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 text-[11px]">
                   {usedTools.map((ut) => (
@@ -499,6 +541,7 @@ export function ChatPanel({
                                     content: next,
                                     model_id: selectedModel || undefined,
                                     effort,
+                                    kb_collection_ids: selectedKb ? [selectedKb] : [],
                                   });
                                 }
                               }}
@@ -578,6 +621,7 @@ export function ChatPanel({
                                 void runStream(`/conversations/${convId}/regenerate`, {
                                   model_id: selectedModel || undefined,
                                   effort,
+                                  kb_collection_ids: selectedKb ? [selectedKb] : [],
                                 })
                               }
                               className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"

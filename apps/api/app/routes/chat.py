@@ -22,8 +22,26 @@ from app.models import Conversation, Message
 from app.models.user import utcnow
 from app.schemas.chat import ChatRequest, EditMessageRequest, RegenerateRequest
 from app.security.deps import AuthContext, require_csrf
+from app.security.guard import guard_cooldown, log_guard_incident
 
 router = APIRouter(prefix="/conversations/{conv_id}", tags=["chat"])
+
+
+async def _enforce_guard_cooldown(db: AsyncSession, user_id: uuid.UUID) -> None:
+    rem = guard_cooldown.check_remaining(user_id)
+    if rem > 0:
+        await log_guard_incident(
+            db,
+            user_id=user_id,
+            source="web",
+            direction="input",
+            action="cooldown",
+            findings=[],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"AI Guard cooldown aktif karena deteksi prompt injection berulang ({rem} dtk).",
+        )
 
 
 async def _get_owned_conv(
@@ -47,6 +65,7 @@ async def stream_chat(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
+    await _enforce_guard_cooldown(db, auth.user.id)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
     imgs = await load_attached_images(db, conv.id, auth.user.id, max_images=1)
     model, route_dec, fb_chain = await resolve_model_with_route(
@@ -83,6 +102,7 @@ async def stream_chat(
         effort=payload.effort,
         route_decision=route_dec,
         fallback_models=fb_chain,
+        kb_collection_ids=payload.kb_collection_ids,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -98,6 +118,7 @@ async def regenerate_reply(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
+    await _enforce_guard_cooldown(db, auth.user.id)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
     active = await load_active_messages(db, conv.id, auth.user.id)
     if not active:
@@ -128,6 +149,7 @@ async def regenerate_reply(
         effort=payload.effort,
         route_decision=route_dec,
         fallback_models=fb_chain,
+        kb_collection_ids=payload.kb_collection_ids,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -144,6 +166,7 @@ async def edit_and_rerun(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
+    await _enforce_guard_cooldown(db, auth.user.id)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
     imgs = await load_attached_images(db, conv.id, auth.user.id, max_images=1)
     model, route_dec, fb_chain = await resolve_model_with_route(
@@ -187,6 +210,7 @@ async def edit_and_rerun(
         effort=payload.effort,
         route_decision=route_dec,
         fallback_models=fb_chain,
+        kb_collection_ids=payload.kb_collection_ids,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)

@@ -87,8 +87,32 @@ export interface AdminToolFlags {
 
 export interface AdminGuardSettings {
   redact_secrets: boolean;
+  redact_pii_id: boolean;
   injection_mode: "off" | "warn" | "block";
   output_filter: boolean;
+  custom_blocklist: string;
+  cooldown_threshold: number;
+  cooldown_sec: number;
+}
+
+export interface GuardIncidentItem {
+  id: string;
+  user_id: string | null;
+  source: string;
+  direction: string;
+  action: string;
+  categories: string;
+  rules: string;
+  severity: string;
+  created_at: string;
+}
+
+export interface GuardIncidentSummary {
+  total: number;
+  blocked: number;
+  redacted: number;
+  warned: number;
+  recent: GuardIncidentItem[];
 }
 
 export interface AdminMcpServer {
