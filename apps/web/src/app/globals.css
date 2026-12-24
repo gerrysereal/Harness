@@ -1,74 +1,74 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #ffffff;
-  --sidebar: #f7f8fa;
+  --bg: #fafafa;
+  --sidebar: #f3f4f6;
   --surface: #ffffff;
-  --surface-muted: #f2f4f8;
+  --surface-muted: #f1f3f7;
   --user-bubble: #eef2ff;
-  --border: #e5e8f0;
-  --border-strong: #cfd6e6;
-  --ink: #111827;
-  --ink-muted: #64748b;
-  --accent: #4d6bfe;
-  --accent-hover: #3b59ec;
-  --accent-soft: rgba(77, 107, 254, 0.11);
+  --border: #e4e7ee;
+  --border-strong: #cdd3e0;
+  --ink: #0f172a;
+  --ink-muted: #5b6475;
+  --accent: #3b63f6;
+  --accent-hover: #2d53e3;
+  --accent-soft: rgba(59, 99, 246, 0.1);
   --accent-ink: #ffffff;
   --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.1);
-  --ok: #16a34a;
-  --code-bg: #11141b;
-  --code-ink: #e6edf3;
-  --shadow-composer: 0 6px 28px rgba(15, 23, 42, 0.07);
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --ok: #15803d;
+  --code-bg: #0f1218;
+  --code-ink: #e5eaf2;
+  --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
   --radius-sm: 8px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #17191e;
-    --sidebar: #111318;
-    --surface: #1e2128;
-    --surface-muted: #262a34;
-    --user-bubble: #252c3f;
-    --border: #2a2f3b;
-    --border-strong: #394050;
-    --ink: #edf0f7;
-    --ink-muted: #8b95a7;
-    --accent: #4d6bfe;
-    --accent-hover: #627eff;
-    --accent-soft: rgba(77, 107, 254, 0.18);
+    --bg: #0b0d11;
+    --sidebar: #0f1217;
+    --surface: #141820;
+    --surface-muted: #1b202b;
+    --user-bubble: #1d2538;
+    --border: #222733;
+    --border-strong: #313847;
+    --ink: #edf0f5;
+    --ink-muted: #8a94a6;
+    --accent: #4c74ff;
+    --accent-hover: #6286ff;
+    --accent-soft: rgba(76, 116, 255, 0.14);
     --accent-ink: #ffffff;
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.12);
-    --ok: #4ade80;
-    --code-bg: #0f1117;
-    --code-ink: #e6edf3;
-    --shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+    --ok: #34d399;
+    --code-bg: #090b0f;
+    --code-ink: #e5eaf2;
+    --shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.38);
   }
 }
 
 :root[data-theme="dark"] {
-  --bg: #17191e;
-  --sidebar: #111318;
-  --surface: #1e2128;
-  --surface-muted: #262a34;
-  --user-bubble: #252c3f;
-  --border: #2a2f3b;
-  --border-strong: #394050;
-  --ink: #edf0f7;
-  --ink-muted: #8b95a7;
-  --accent: #4d6bfe;
-  --accent-hover: #627eff;
-  --accent-soft: rgba(77, 107, 254, 0.18);
+  --bg: #0b0d11;
+  --sidebar: #0f1217;
+  --surface: #141820;
+  --surface-muted: #1b202b;
+  --user-bubble: #1d2538;
+  --border: #222733;
+  --border-strong: #313847;
+  --ink: #edf0f5;
+  --ink-muted: #8a94a6;
+  --accent: #4c74ff;
+  --accent-hover: #6286ff;
+  --accent-soft: rgba(76, 116, 255, 0.14);
   --accent-ink: #ffffff;
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.12);
-  --ok: #4ade80;
-  --code-bg: #0f1117;
-  --code-ink: #e6edf3;
-  --shadow-composer: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --ok: #34d399;
+  --code-bg: #090b0f;
+  --code-ink: #e5eaf2;
+  --shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.38);
 }
 
 body {
@@ -76,11 +76,17 @@ body {
   color: var(--ink);
   font-family: var(--font-inter), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 code,
 pre {
   font-family: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--ink);
 }
 
 * {

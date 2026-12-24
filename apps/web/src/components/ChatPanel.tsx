@@ -434,12 +434,22 @@ export function ChatPanel({
       </header>
 
       {isEmpty ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-4 pb-16">
+        <div className="flex flex-1 flex-col items-center justify-center px-5 pb-14">
           <div className="w-full max-w-2xl space-y-6">
-            <div className="flex flex-col items-center text-center">
-              <HarnessMark className="h-11 w-11 shadow-sm" />
-              <h2 className="mt-4 text-2xl font-semibold tracking-tight">{t.welcomeGreeting}</h2>
-              <p className="mt-1.5 max-w-md text-sm" style={{ color: "var(--ink-muted)" }}>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2.5">
+                <HarnessMark className="h-8 w-8" />
+                <span
+                  className="font-mono text-[11px] uppercase tracking-wider"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  Harness Workspace
+                </span>
+              </div>
+              <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+                {t.welcomeGreeting}
+              </h2>
+              <p className="max-w-lg text-sm leading-relaxed" style={{ color: "var(--ink-muted)" }}>
                 {t.welcomeSub}
               </p>
             </div>
@@ -451,17 +461,29 @@ export function ChatPanel({
                   type="button"
                   disabled={models.length === 0}
                   onClick={() => sendText(prompt)}
-                  className="rounded-xl border p-3 text-left text-xs leading-relaxed transition hover:border-[var(--accent)] disabled:opacity-45"
+                  className="group flex flex-col justify-between gap-2 rounded-xl border p-3.5 text-left text-xs leading-relaxed transition hover:border-[var(--accent)] hover:bg-[var(--surface-muted)] disabled:opacity-45"
                   style={{
                     background: "var(--surface)",
                     borderColor: "var(--border)",
                     color: "var(--ink-muted)",
                   }}
                 >
-                  {prompt}
+                  <span className="transition group-hover:text-[var(--ink)]">{prompt}</span>
+                  <span
+                    className="font-mono text-[10px] opacity-60 transition group-hover:opacity-100"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    →
+                  </span>
                 </button>
               ))}
             </div>
+            <p
+              className="text-center font-mono text-[11px]"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              Auto Router · 5-Layer Cache · AI Guard · Knowledge Base RAG · Ctrl+V Screenshot
+            </p>
           </div>
         </div>
       ) : (
@@ -614,8 +636,8 @@ export function ChatPanel({
                       ) : (
                         <>
                           <div
-                            className="max-w-[85%] rounded-2xl px-4 py-2.5 text-[15px] leading-7 whitespace-pre-wrap break-words"
-                            style={{ background: "var(--user-bubble)" }}
+                            className="max-w-[85%] rounded-2xl border px-4 py-2.5 text-[15px] leading-7 whitespace-pre-wrap break-words"
+                            style={{ background: "var(--user-bubble)", borderColor: "var(--border)" }}
                           >
                             {m.content}
                           </div>

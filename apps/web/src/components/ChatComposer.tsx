@@ -203,7 +203,10 @@ export function ChatComposer({
         </p>
       )}
 
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div
+        className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t pt-2.5"
+        style={{ borderColor: "var(--border)" }}
+      >
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedModel}

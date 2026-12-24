@@ -12,6 +12,7 @@ import {
   IconSun,
   IconTrash,
 } from "@/components/Icons";
+import { LandingPage } from "@/components/LandingPage";
 import { ApiError, AuthResponse, ConversationItem, UserPublic, apiFetch } from "@/lib/api";
 import { ModelPublic } from "@/lib/chat";
 import { Locale, getMessages } from "@/lib/i18n";
@@ -140,45 +141,14 @@ export function WorkspaceShell() {
 
   if (!user) {
     return (
-      <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-5 py-12">
-        <section
-          className="rounded-[var(--radius-lg)] border p-8 text-center"
-          style={{
-            background: "var(--surface)",
-            borderColor: "var(--border)",
-            boxShadow: "var(--shadow-composer)",
-          }}
-        >
-          <div className="mx-auto flex justify-center">
-            <HarnessMark className="h-12 w-12" />
-          </div>
-          <h1 className="mt-4 text-2xl font-semibold tracking-tight">{t.appName}</h1>
-          <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--ink-muted)" }}>
-            {t.tagline}
-          </p>
-          {error && (
-            <p className="mt-3 text-sm" style={{ color: "var(--danger)" }}>
-              {error}
-            </p>
-          )}
-          <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
-            <Link
-              href="/login"
-              className="flex-1 rounded-xl px-4 py-2.5 text-sm font-medium transition hover:opacity-90"
-              style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
-            >
-              {t.loginSubmit}
-            </Link>
-            <Link
-              href="/signup"
-              className="flex-1 rounded-xl border px-4 py-2.5 text-sm font-medium transition hover:bg-[var(--surface-muted)]"
-              style={{ borderColor: "var(--border-strong)" }}
-            >
-              {t.signupSubmit}
-            </Link>
-          </div>
-        </section>
-      </main>
+      <LandingPage
+        locale={locale}
+        onChangeLocale={setLocale}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        error={error}
+        t={t}
+      />
     );
   }
 
@@ -237,15 +207,19 @@ export function WorkspaceShell() {
           <button
             type="button"
             onClick={onNewChat}
-            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs font-semibold transition hover:opacity-90"
-            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition hover:border-[var(--accent)]"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border-strong)",
+              color: "var(--ink)",
+            }}
           >
-            <IconPlus className="h-4 w-4" />
+            <IconPlus className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
             {t.newChat}
           </button>
 
           <div
-            className="mt-3 flex items-center gap-2 rounded-xl border px-2.5 py-1.5"
+            className="mt-2.5 flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition focus-within:border-[var(--accent)]"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}
           >
             <IconSearch className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-muted)" }} />
@@ -260,7 +234,14 @@ export function WorkspaceShell() {
             />
           </div>
 
-          <nav className="mt-3 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
+          <div
+            className="mt-4 px-2 font-mono text-[10px] uppercase tracking-wider"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            {locale === "id" ? "Riwayat" : "History"}
+          </div>
+
+          <nav className="mt-1.5 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
             {convs.length === 0 ? (
               <p className="px-2 py-4 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
                 {t.emptyChats}
@@ -271,12 +252,19 @@ export function WorkspaceShell() {
                 return (
                   <div
                     key={c.id}
-                    className="group flex items-center gap-1 rounded-xl px-2.5 py-2 text-xs transition"
+                    className="group relative flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs transition hover:bg-[var(--surface-muted)]"
                     style={{
                       background: isActive ? "var(--surface-muted)" : "transparent",
-                      fontWeight: isActive ? 600 : 400,
+                      color: isActive ? "var(--ink)" : "var(--ink-muted)",
+                      fontWeight: isActive ? 500 : 400,
                     }}
                   >
+                    {isActive && (
+                      <span
+                        className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => setActiveId(c.id)}
@@ -300,53 +288,64 @@ export function WorkspaceShell() {
           </nav>
 
           <div
-            className="mt-3 space-y-2 border-t pt-3 text-xs"
+            className="mt-3 space-y-2.5 border-t pt-3 text-xs"
             style={{ borderColor: "var(--border)" }}
           >
-            <div className="flex flex-wrap gap-1.5">
+            <div className="grid grid-cols-2 gap-1">
+              <Link
+                href="/kb"
+                className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Knowledge Base
+              </Link>
               <Link
                 href="/usage"
-                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
                 style={{ color: "var(--ink-muted)" }}
               >
                 {t.usageLink}
               </Link>
               <Link
                 href="/keys"
-                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
                 style={{ color: "var(--ink-muted)" }}
               >
                 {t.keysLink}
               </Link>
               <Link
                 href="/my-models"
-                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
+                className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
                 style={{ color: "var(--ink-muted)" }}
               >
                 API Saya
               </Link>
-              <Link
-                href="/kb"
-                className="rounded-lg px-2 py-1 transition hover:bg-[var(--surface-muted)]"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                Knowledge Base
-              </Link>
               {user.role === "admin" && (
                 <Link
                   href="/admin"
-                  className="rounded-lg px-2 py-1 font-medium transition hover:bg-[var(--surface-muted)]"
-                  style={{ color: "var(--accent)" }}
+                  className="col-span-2 rounded-lg border px-2.5 py-1.5 text-center font-medium transition hover:border-[var(--accent)]"
+                  style={{
+                    borderColor: "var(--border)",
+                    background: "var(--surface)",
+                    color: "var(--accent)",
+                  }}
                 >
                   {t.adminLink}
                 </Link>
               )}
             </div>
-            <div className="flex items-center justify-between gap-2 px-1">
+            <div
+              className="flex items-center justify-between gap-2 border-t pt-2.5 px-1"
+              style={{ borderColor: "var(--border)" }}
+            >
               <div className="flex min-w-0 items-center gap-2">
                 <span
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold uppercase"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-mono text-[11px] font-semibold uppercase"
+                  style={{
+                    background: "var(--surface)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--ink)",
+                  }}
                 >
                   {user.display_name.slice(0, 1)}
                 </span>

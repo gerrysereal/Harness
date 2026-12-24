@@ -6,8 +6,9 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
 const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
-  title: "Harness — Asisten AI",
-  description: "Asisten AI serbaguna untuk percakapan, dokumen, dan alat kerja.",
+  title: "Harness — Self-Hosted AI Workspace & Gateway",
+  description:
+    "Ruang kerja AI multi-model dengan router otomatis, 5-layer cache hemat token, AI Guard, Knowledge Base RAG, dan MCP sandbox.",
 };
 
 export default function RootLayout({
