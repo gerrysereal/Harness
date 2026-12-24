@@ -28,7 +28,13 @@ export interface ChatMeta {
   dropped_turns: number;
   summarized: boolean;
   cache_hit?: boolean;
+  cache_layer?: string;
   tokens_saved?: number;
+  routed_tier?: string | null;
+  routed_reason?: string | null;
+  fallback_from?: string | null;
+  cached_tokens?: number;
+  cost_usd?: number;
 }
 
 export interface SseEvent {

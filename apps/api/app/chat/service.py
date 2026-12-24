@@ -8,13 +8,14 @@ from fastapi import HTTPException, status
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.capacity.limits import record_usage
+from app.capacity.limits import calculate_cost_usd, record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
 from app.chat.optimizer import (
     optimize_turns,
     response_cache,
     select_relevant_mcp_schemas,
+    semantic_cache,
 )
 from app.chat.prompt import build_system_prompt
 from app.chat.provider import (
@@ -25,6 +26,13 @@ from app.chat.provider import (
     OpenAICompatibleProvider,
     ReasoningDeltaEvent,
     ToolCallDeltaEvent,
+)
+from app.chat.router import (
+    RouteDecision,
+    build_fallback_chain,
+    classify_prompt_tier,
+    get_router_settings,
+    pick_routed_model,
 )
 from app.chat.sse import format_sse
 from app.chat.tool_parser import XmlToolStreamFilter, parse_text_tool_calls
@@ -53,37 +61,63 @@ async def resolve_model(
     *,
     user_id: uuid.UUID | None = None,
 ) -> ModelConfig:
+    model, _, _ = await resolve_model_with_route(
+        db, requested_id, fallback_id, user_id=user_id
+    )
+    return model
+
+
+async def resolve_model_with_route(
+    db: AsyncSession,
+    requested_id: str | None,
+    fallback_id: str | None,
+    *,
+    user_id: uuid.UUID | None = None,
+    prompt_text: str = "",
+    has_images: bool = False,
+    effort: str = "medium",
+) -> tuple[ModelConfig, RouteDecision | None, list[ModelConfig]]:
     owner_filter = (
         or_(ModelConfig.owner_user_id.is_(None), ModelConfig.owner_user_id == user_id)
         if user_id is not None
         else ModelConfig.owner_user_id.is_(None)
     )
-    target_id = requested_id or fallback_id
-    if target_id:
-        model = await db.scalar(
-            select(ModelConfig).where(
-                ModelConfig.id == target_id,
-                ModelConfig.enabled.is_(True),
-                owner_filter,
+    available = list(
+        (
+            await db.scalars(
+                select(ModelConfig)
+                .where(ModelConfig.enabled.is_(True), owner_filter)
+                .order_by(ModelConfig.display_name.asc())
             )
-        )
-        if model is None:
+        ).all()
+    )
+    target_id = requested_id or fallback_id
+    if target_id and target_id != "auto":
+        match = next((m for m in available if m.id == target_id), None)
+        if match is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Selected model is unavailable"
             )
-        return model
-    model = await db.scalar(
-        select(ModelConfig)
-        .where(ModelConfig.enabled.is_(True), owner_filter)
-        .order_by(ModelConfig.display_name.asc())
-        .limit(1)
-    )
-    if model is None:
+        router_cfg = await get_router_settings(db)
+        return match, None, build_fallback_chain(match, available, router_cfg)
+
+    if not available:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="No enabled models configured",
         )
-    return model
+
+    router_cfg = await get_router_settings(db)
+    if target_id == "auto":
+        decision = classify_prompt_tier(
+            prompt_text, has_images=has_images, effort=effort
+        )
+        chosen = pick_routed_model(available, decision, router_cfg)
+        chain = build_fallback_chain(chosen, available, router_cfg)
+        return chosen, decision, chain
+
+    chosen = available[0]
+    return chosen, None, build_fallback_chain(chosen, available, router_cfg)
 
 
 async def load_active_messages(
@@ -150,6 +184,8 @@ async def generate_sse_reply(
     user_role: str = "user",
     bypass_cache: bool = False,
     effort: str = "medium",
+    route_decision: RouteDecision | None = None,
+    fallback_models: list[ModelConfig] | None = None,
 ) -> AsyncIterator[str]:
     settings = get_settings()
     guard_cfg = await get_guard_settings(db)
@@ -212,6 +248,11 @@ async def generate_sse_reply(
     if opt_cfg.compress_context:
         turns, tokens_saved = optimize_turns(turns, model.id)
 
+    cached_summary = (
+        conv.context_summary
+        if conv.context_summary and conv.context_summary_upto_count > 0
+        else None
+    )
     budget = fit_context_budget(
         history=turns,
         context_limit=eff_ctx,
@@ -219,14 +260,18 @@ async def generate_sse_reply(
         margin=settings.context_margin_tokens,
         system_prompt=build_system_prompt(model.display_name, model.id, effort=effort),
         model_id=model.id,
+        cached_summary=cached_summary,
     )
     started = time.monotonic()
     chunks: list[str] = []
     prompt_tokens_final = budget.prompt_tokens
     completion_tokens: int | None = None
+    cached_tokens_final = 0
     finished_ok = False
     had_error = False
     used_tools = False
+    active_model = model
+    fallback_from: str | None = None
     convo_turns = list(budget.messages)
     if attached_images:
         for i in range(len(convo_turns) - 1, -1, -1):
@@ -240,11 +285,11 @@ async def generate_sse_reply(
     tool_flags = await get_tool_flags(db)
     mcp_schemas: list[dict[str, object]] = []
     mcp_dispatch: dict[str, McpToolBinding] = {}
+    latest_user_prompt = next(
+        (t.content for t in reversed(convo_turns) if t.role == "user"), ""
+    )
     if model.supports_tools:
         all_mcp_schemas, mcp_dispatch = await load_allowed_mcp_tools(db, user_role=user_role)
-        latest_user_prompt = next(
-            (t.content for t in reversed(convo_turns) if t.role == "user"), ""
-        )
         if opt_cfg.compress_context:
             mcp_schemas, schema_saved = select_relevant_mcp_schemas(
                 all_mcp_schemas, latest_user_prompt, model.id
@@ -260,15 +305,34 @@ async def generate_sse_reply(
         else None
     )
 
+    single_turn_advisory = sum(1 for t in turns if t.role == "user") == 1
     cache_eligible = (
         opt_cfg.response_cache
         and not seen_files
         and not attached_images
         and model.temperature <= 0.4
     )
-    cache_key = response_cache.build_key(model.id, convo_turns) if cache_eligible else ""
+    cache_key = (
+        response_cache.build_key(model.id, convo_turns, effort=effort)
+        if cache_eligible
+        else ""
+    )
     cached = response_cache.get(cache_key) if (cache_eligible and not bypass_cache) else None
+    cache_hit_layer = "exact" if cached is not None else "none"
+    if (
+        cached is None
+        and cache_eligible
+        and opt_cfg.semantic_cache
+        and single_turn_advisory
+        and not bypass_cache
+    ):
+        sem_reply, _sim = semantic_cache.lookup(model.id, effort, latest_user_prompt)
+        if sem_reply is not None:
+            cached = sem_reply
+            cache_hit_layer = "semantic"
+
     if cached is not None:
+        total_saved_hit = cached.tokens_in + cached.tokens_out + tokens_saved
         yield format_sse(
             "meta",
             {
@@ -278,7 +342,10 @@ async def generate_sse_reply(
                 "dropped_turns": budget.dropped_turns,
                 "summarized": budget.summarized,
                 "cache_hit": True,
-                "tokens_saved": cached.tokens_in + cached.tokens_out + tokens_saved,
+                "cache_layer": cache_hit_layer,
+                "tokens_saved": total_saved_hit,
+                "routed_tier": route_decision.tier if route_decision else None,
+                "routed_reason": route_decision.reason if route_decision else None,
             },
         )
         if guard_findings:
@@ -310,6 +377,9 @@ async def generate_sse_reply(
             model_id=model.id,
             tokens_in=0,
             tokens_out=0,
+            tokens_saved=total_saved_hit,
+            cost_usd=0.0,
+            cache_layer=cache_hit_layer,
             latency_ms=latency_ms,
             status_label="cache_hit",
         )
@@ -321,17 +391,23 @@ async def generate_sse_reply(
                 "token_count": cached.tokens_out,
                 "tokens_in": 0,
                 "tokens_out": 0,
-                "tokens_saved": cached.tokens_in + cached.tokens_out + tokens_saved,
+                "tokens_saved": total_saved_hit,
+                "cost_usd": 0.0,
                 "latency_ms": latency_ms,
                 "cache_hit": True,
+                "cache_layer": cache_hit_layer,
             },
         )
         return
 
-    # Detach loaded ORM instances (model, MCP servers) and release the read transaction
-    # before long upstream LLM streaming so DB pool connections do not idle-in-transaction.
+    # Detach loaded ORM instances (model, fallback models, MCP servers) and release
+    # the read transaction before long upstream LLM streaming.
     conv_id = conv.id
-    model_id = model.id
+    attempt_models = list(fallback_models) if fallback_models else [model]
+    if attempt_models[0].id != model.id:
+        attempt_models = [model, *[m for m in attempt_models if m.id != model.id]]
+    new_context_summary = budget.summary_text if budget.dropped_turns > 0 else None
+    new_context_dropped = budget.dropped_turns
     db.expunge_all()
     await db.rollback()
 
@@ -348,7 +424,10 @@ async def generate_sse_reply(
                 "dropped_turns": budget.dropped_turns,
                 "summarized": budget.summarized,
                 "cache_hit": False,
+                "cache_layer": "none",
                 "tokens_saved": tokens_saved,
+                "routed_tier": route_decision.tier if route_decision else None,
+                "routed_reason": route_decision.reason if route_decision else None,
             },
         )
         if seen_files:
@@ -379,49 +458,83 @@ async def generate_sse_reply(
             round_deltas: list[str] = []
             xml_filter = XmlToolStreamFilter() if tools else None
             has_xml_calls = False
-            async for ev in _stream_from_provider(
-                provider,
-                model,
-                convo_turns,
-                tools,
-                max_tokens_override=eff_max_out,
-                reasoning_effort=effort,
-            ):
-                if isinstance(ev, ReasoningDeltaEvent):
-                    yield format_sse("reasoning", {"content": ev.content})
-                elif isinstance(ev, DeltaEvent):
-                    safe_out = xml_filter.feed(ev.content) if xml_filter else ev.content
-                    if safe_out:
-                        round_deltas.append(safe_out)
-                        chunks.append(safe_out)
-                        yield format_sse("delta", {"content": safe_out})
-                elif isinstance(ev, ToolCallDeltaEvent):
-                    entry = pending_calls.setdefault(
-                        ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
-                    )
-                    if ev.call_id:
-                        entry["id"] = ev.call_id
-                    if ev.name:
-                        entry["name"] = ev.name
-                    entry["args"] += ev.arguments_delta
+
+            stream_candidates = (
+                attempt_models if (_round == 0 and not chunks) else [active_model]
+            )
+            stream_failed_msg: str | None = None
+            for cand_idx, cand_model in enumerate(stream_candidates):
+                stream_failed_msg = None
+                if cand_idx > 0:
+                    fallback_from = active_model.id
+                    active_model = cand_model
                     yield format_sse(
-                        "tool_call",
+                        "meta",
                         {
-                            "index": ev.index,
-                            "id": entry["id"] or None,
-                            "name": entry["name"] or None,
-                            "arguments_delta": ev.arguments_delta,
+                            "model_id": active_model.id,
+                            "prompt_tokens": budget.prompt_tokens,
+                            "budget_tokens": budget.budget_tokens,
+                            "dropped_turns": budget.dropped_turns,
+                            "summarized": budget.summarized,
+                            "cache_hit": False,
+                            "cache_layer": "none",
+                            "tokens_saved": tokens_saved,
+                            "fallback_from": fallback_from,
                         },
                     )
-                elif isinstance(ev, ErrorEvent):
-                    had_error = True
-                    yield format_sse("error", {"message": ev.message})
-                    return
-                elif isinstance(ev, DoneEvent):
-                    if ev.prompt_tokens is not None:
-                        prompt_tokens_final = ev.prompt_tokens
-                    if ev.completion_tokens is not None:
-                        completion_tokens = ev.completion_tokens
+                async for ev in _stream_from_provider(
+                    provider,
+                    active_model,
+                    convo_turns,
+                    tools if active_model.supports_tools else None,
+                    max_tokens_override=eff_max_out,
+                    reasoning_effort=effort,
+                ):
+                    if isinstance(ev, ReasoningDeltaEvent):
+                        yield format_sse("reasoning", {"content": ev.content})
+                    elif isinstance(ev, DeltaEvent):
+                        safe_out = xml_filter.feed(ev.content) if xml_filter else ev.content
+                        if safe_out:
+                            round_deltas.append(safe_out)
+                            chunks.append(safe_out)
+                            yield format_sse("delta", {"content": safe_out})
+                    elif isinstance(ev, ToolCallDeltaEvent):
+                        entry = pending_calls.setdefault(
+                            ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
+                        )
+                        if ev.call_id:
+                            entry["id"] = ev.call_id
+                        if ev.name:
+                            entry["name"] = ev.name
+                        entry["args"] += ev.arguments_delta
+                        yield format_sse(
+                            "tool_call",
+                            {
+                                "index": ev.index,
+                                "id": entry["id"] or None,
+                                "name": entry["name"] or None,
+                                "arguments_delta": ev.arguments_delta,
+                            },
+                        )
+                    elif isinstance(ev, ErrorEvent):
+                        stream_failed_msg = ev.message
+                        break
+                    elif isinstance(ev, DoneEvent):
+                        if ev.prompt_tokens is not None:
+                            prompt_tokens_final = ev.prompt_tokens
+                        if ev.completion_tokens is not None:
+                            completion_tokens = ev.completion_tokens
+                        if ev.cached_tokens is not None and ev.cached_tokens > 0:
+                            cached_tokens_final = ev.cached_tokens
+                if stream_failed_msg is None:
+                    break
+                # Only retry next fallback if nothing has been emitted yet
+                if chunks or pending_calls:
+                    break
+            if stream_failed_msg is not None:
+                had_error = True
+                yield format_sse("error", {"message": stream_failed_msg})
+                return
 
             if xml_filter is not None:
                 safe_tail, suppressed_xml = xml_filter.flush()
@@ -470,12 +583,13 @@ async def generate_sse_reply(
                 out, tool_seen = await execute_tool(
                     db,
                     user_id,
-                    conv.id,
+                    conv_id,
                     call["name"],
                     call["args"],
                     tool_flags,
                     mcp_dispatch=mcp_dispatch,
                     actor_role=user_role,
+                    use_tool_cache=opt_cfg.tool_cache,
                 )
                 binding = mcp_dispatch.get(call["name"])
                 yield format_sse(
@@ -512,7 +626,7 @@ async def generate_sse_reply(
             )
             async for ev in _stream_from_provider(
                 provider,
-                model,
+                active_model,
                 convo_turns,
                 None,
                 max_tokens_override=eff_max_out,
@@ -532,6 +646,8 @@ async def generate_sse_reply(
                         prompt_tokens_final = ev.prompt_tokens
                     if ev.completion_tokens is not None:
                         completion_tokens = ev.completion_tokens
+                    if ev.cached_tokens is not None and ev.cached_tokens > 0:
+                        cached_tokens_final = ev.cached_tokens
         finished_ok = True
     finally:
         ticket.release()
@@ -548,7 +664,13 @@ async def generate_sse_reply(
         if completion_tokens is not None:
             tokens_out = completion_tokens
         else:
-            tokens_out = count_tokens(full_text, model.id)
+            tokens_out = count_tokens(full_text, active_model.id)
+        if cached_tokens_final > 0:
+            response_cache.record_provider_cached(cached_tokens_final)
+        cost_usd = calculate_cost_usd(
+            active_model, prompt_tokens_final, cached_tokens_final, tokens_out
+        )
+        final_cache_layer = "provider" if cached_tokens_final > 0 else "none"
         status_label = "ok" if finished_ok else ("error" if had_error else "cancelled")
         assistant_msg_id: uuid.UUID | None = None
 
@@ -561,13 +683,17 @@ async def generate_sse_reply(
                     role="assistant",
                     content=full_text,
                     token_count=tokens_out,
-                    model_id=model_id,
+                    model_id=active_model.id,
                 )
                 session.add(msg)
+                conv_vals: dict[str, object] = {"updated_at": utcnow()}
+                if new_context_summary:
+                    conv_vals["context_summary"] = new_context_summary
+                    conv_vals["context_summary_upto_count"] = new_context_dropped
                 await session.execute(
                     update(Conversation)
                     .where(Conversation.id == conv_id)
-                    .values(updated_at=utcnow())
+                    .values(**conv_vals)
                 )
                 await session.commit()
                 saved_id = msg.id
@@ -576,9 +702,13 @@ async def generate_sse_reply(
                     session,
                     user_id=user_id,
                     conversation_id=conv_id,
-                    model_id=model_id,
+                    model_id=active_model.id,
                     tokens_in=prompt_tokens_final,
                     tokens_out=tokens_out,
+                    cached_tokens=cached_tokens_final,
+                    tokens_saved=tokens_saved,
+                    cost_usd=cost_usd,
+                    cache_layer=final_cache_layer,
                     latency_ms=latency_ms,
                     status_label=status_label,
                 )
@@ -602,17 +732,30 @@ async def generate_sse_reply(
                 tokens_out,
                 ttl_sec=opt_cfg.cache_ttl_sec,
             )
+            if opt_cfg.semantic_cache and single_turn_advisory:
+                semantic_cache.put(
+                    active_model.id,
+                    effort,
+                    latest_user_prompt,
+                    full_text,
+                    prompt_tokens_final,
+                    tokens_out,
+                    ttl_sec=opt_cfg.cache_ttl_sec,
+                )
         if finished_ok:
             yield format_sse(
                 "done",
                 {
                     "message_id": str(assistant_msg_id) if assistant_msg_id else None,
-                    "model_id": model_id,
+                    "model_id": active_model.id,
                     "token_count": tokens_out,
                     "tokens_in": prompt_tokens_final,
                     "tokens_out": tokens_out,
+                    "cached_tokens": cached_tokens_final,
                     "tokens_saved": tokens_saved,
+                    "cost_usd": cost_usd,
                     "latency_ms": latency_ms,
                     "cache_hit": False,
+                    "cache_layer": final_cache_layer,
                 },
             )

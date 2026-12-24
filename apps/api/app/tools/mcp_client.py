@@ -17,7 +17,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.chat.optimizer import compress_tool_output
+from app.chat.optimizer import ToolResultCache, compress_tool_output, tool_result_cache
 from app.config import get_settings
 from app.files.context import wrap_untrusted_data
 from app.models.mcp_server import McpServer
@@ -248,7 +248,19 @@ async def execute_mcp_tool(
     *,
     actor_id: str,
     actor_role: str,
+    use_cache: bool = True,
 ) -> str:
+    cacheable = use_cache and binding.tool_name in ToolResultCache.CACHEABLE_TOOLS
+    cache_key = (
+        ToolResultCache.build_key(str(binding.server.id), binding.tool_name, arguments)
+        if cacheable
+        else ""
+    )
+    if cacheable:
+        cached_out = tool_result_cache.get(cache_key)
+        if cached_out is not None:
+            return cached_out
+
     api_key = decrypt_secret(binding.server.api_key_encrypted)
     # Map non-admin Harness users to AgentWorkbench's sandbox-enabled 'qa' role.
     mcp_role = "admin" if actor_role == "admin" else "qa"
@@ -277,7 +289,10 @@ async def execute_mcp_tool(
         redact_secrets=True,
         check_injection=False,
     ).sanitized_text
-    return wrap_untrusted_data(
+    wrapped = wrap_untrusted_data(
         source=f"mcp:{binding.server.name}/{binding.tool_name}",
         content=guarded,
     )
+    if cacheable:
+        tool_result_cache.put(cache_key, wrapped, ttl_sec=300)
+    return wrapped

@@ -12,6 +12,7 @@ import {
   AdminModel,
   AdminOptimizerSettings,
   AdminProvider,
+  AdminRouterSettings,
   AdminToolFlags,
   AdminUsage,
   AdminUser,
@@ -19,6 +20,7 @@ import {
 import { AuthResponse, apiFetch } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
+import { formatUsd } from "@/lib/usage";
 
 export function AdminView() {
   const [tab, setTab] = useState<"providers" | "models" | "mcp" | "users" | "tools" | "usage">("providers");
@@ -29,8 +31,28 @@ export function AdminView() {
   const [optimizer, setOptimizer] = useState<AdminOptimizerSettings>({
     compress_context: true,
     response_cache: true,
+    semantic_cache: true,
+    tool_cache: true,
     cache_ttl_sec: 600,
-    stats: { entries: 0, hits: 0, misses: 0, tokens_saved_cache: 0, tokens_saved_compression: 0 },
+    stats: {
+      entries: 0,
+      hits: 0,
+      misses: 0,
+      tokens_saved_cache: 0,
+      tokens_saved_compression: 0,
+      provider_cached_tokens: 0,
+      semantic_hits: 0,
+      semantic_entries: 0,
+      tool_cache_hits: 0,
+      tool_cache_entries: 0,
+    },
+  });
+  const [routerCfg, setRouterCfg] = useState<AdminRouterSettings>({
+    fast_model: "",
+    code_model: "",
+    reasoning_model: "",
+    vision_model: "",
+    fallback_models: [],
   });
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [models, setModels] = useState<AdminModel[]>([]);
@@ -64,7 +86,7 @@ export function AdminView() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [p, u, m, g, tf, gs, mc, opt] = await Promise.all([
+    const [p, u, m, g, tf, gs, mc, opt, rt] = await Promise.all([
       apiFetch<AdminProvider[]>("/admin/providers"),
       apiFetch<AdminUser[]>("/admin/users"),
       apiFetch<AdminModel[]>("/admin/models"),
@@ -73,6 +95,7 @@ export function AdminView() {
       apiFetch<AdminGuardSettings>("/admin/guard"),
       apiFetch<AdminMcpServer[]>("/admin/mcp-servers"),
       apiFetch<AdminOptimizerSettings>("/admin/optimizer"),
+      apiFetch<AdminRouterSettings>("/admin/router"),
     ]);
     setProviders(p);
     setUsers(u);
@@ -82,6 +105,7 @@ export function AdminView() {
     setGuard(gs);
     setMcpServers(mc);
     setOptimizer(opt);
+    setRouterCfg(rt);
   }, []);
 
   useEffect(() => {
@@ -231,6 +255,30 @@ export function AdminView() {
     await loadAll();
   }
 
+  async function onPatchModelPrice(
+    m: AdminModel,
+    field: "price_input_per_1m" | "price_cached_per_1m" | "price_output_per_1m",
+    val: number,
+  ) {
+    if (Number.isNaN(val) || val < 0 || val === (m[field] ?? 0)) return;
+    await apiFetch<AdminModel>(`/admin/models/${encodeURIComponent(m.id)}`, {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ [field]: val }),
+    });
+    await loadAll();
+  }
+
+  async function onPatchUserCostLimit(u: AdminUser, val: number) {
+    if (Number.isNaN(val) || val < 0 || val === (u.daily_cost_limit_usd ?? 0)) return;
+    await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
+      method: "PATCH",
+      csrfToken: csrf,
+      body: JSON.stringify({ daily_cost_limit_usd: val }),
+    });
+    await loadAll();
+  }
+
   async function onToggleUser(u: AdminUser) {
     await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
       method: "PATCH",
@@ -337,6 +385,8 @@ export function AdminView() {
           csrf={csrf}
           servers={mcpServers}
           optimizer={optimizer}
+          routerCfg={routerCfg}
+          models={models}
           onChanged={loadAll}
           onError={setError}
         />
@@ -519,6 +569,44 @@ export function AdminView() {
                     {m.base_url} · ctx {m.context_limit} · conc {m.concurrency_limit}
                     {m.supports_tools ? " · tools" : ""}
                   </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    <label className="inline-flex items-center gap-1">
+                      <span>$/1M in</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        defaultValue={m.price_input_per_1m ?? 0}
+                        onBlur={(e) => void onPatchModelPrice(m, "price_input_per_1m", Number(e.target.value))}
+                        className="w-16 rounded border px-1.5 py-0.5 font-mono"
+                        style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <span>cached</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        defaultValue={m.price_cached_per_1m ?? 0}
+                        onBlur={(e) => void onPatchModelPrice(m, "price_cached_per_1m", Number(e.target.value))}
+                        className="w-16 rounded border px-1.5 py-0.5 font-mono"
+                        style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <span>out</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        defaultValue={m.price_output_per_1m ?? 0}
+                        onBlur={(e) => void onPatchModelPrice(m, "price_output_per_1m", Number(e.target.value))}
+                        className="w-16 rounded border px-1.5 py-0.5 font-mono"
+                        style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                      />
+                    </label>
+                  </div>
                 </div>
                 <div className="flex items-center gap-3">
                   <button
@@ -563,6 +651,21 @@ export function AdminView() {
                 <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
                   {u.today_tokens_used.toLocaleString()} / {u.daily_token_quota.toLocaleString()} tok · {u.rate_limit_rpm} rpm
                 </p>
+                <label
+                  className="mt-1.5 inline-flex items-center gap-1.5 text-[11px]"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  <span>Limit biaya harian ($, 0 = tanpa batas)</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    defaultValue={u.daily_cost_limit_usd ?? 0}
+                    onBlur={(e) => void onPatchUserCostLimit(u, Number(e.target.value))}
+                    className="w-20 rounded border px-1.5 py-0.5 font-mono"
+                    style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+                  />
+                </label>
               </div>
               <button
                 type="button"
@@ -666,7 +769,7 @@ export function AdminView() {
 
       {tab === "usage" && usage && (
         <section
-          className="rounded-2xl border p-5 text-sm"
+          className="space-y-4 rounded-2xl border p-5 text-sm"
           style={{ background: "var(--surface)", borderColor: "var(--border)" }}
         >
           <p className="font-medium">
@@ -674,6 +777,54 @@ export function AdminView() {
             Tokens: {usage.total_tokens_in.toLocaleString()} in /{" "}
             {usage.total_tokens_out.toLocaleString()} out
           </p>
+          <div className="grid gap-2 text-xs sm:grid-cols-3">
+            <div className="rounded-xl border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Estimasi Total Biaya</span>
+              <p className="mt-0.5 font-mono text-sm font-semibold">{formatUsd(usage.total_cost_usd)}</p>
+            </div>
+            <div className="rounded-xl border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Provider KV-Cache</span>
+              <p className="mt-0.5 font-mono text-sm font-semibold" style={{ color: "var(--ok)" }}>
+                {(usage.total_cached_tokens ?? 0).toLocaleString()} tok
+              </p>
+            </div>
+            <div className="rounded-xl border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Total Token Dihemat</span>
+              <p className="mt-0.5 font-mono text-sm font-semibold" style={{ color: "var(--ok)" }}>
+                {(usage.total_tokens_saved ?? 0).toLocaleString()} tok
+              </p>
+            </div>
+          </div>
+          {usage.by_model.length > 0 && (
+            <div className="overflow-x-auto text-xs">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b" style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}>
+                    <th className="py-1.5">Model</th>
+                    <th className="py-1.5">Req</th>
+                    <th className="py-1.5">In</th>
+                    <th className="py-1.5">Cached</th>
+                    <th className="py-1.5">Out</th>
+                    <th className="py-1.5">Biaya</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {usage.by_model.map((m) => (
+                    <tr key={m.model_id} className="border-b last:border-0" style={{ borderColor: "var(--border)" }}>
+                      <td className="py-1.5 font-mono">{m.model_id}</td>
+                      <td className="py-1.5">{m.requests}</td>
+                      <td className="py-1.5">{m.tokens_in.toLocaleString()}</td>
+                      <td className="py-1.5" style={{ color: "var(--ok)" }}>
+                        {(m.cached_tokens ?? 0).toLocaleString()}
+                      </td>
+                      <td className="py-1.5">{m.tokens_out.toLocaleString()}</td>
+                      <td className="py-1.5 font-mono">{formatUsd(m.cost_usd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
     </main>

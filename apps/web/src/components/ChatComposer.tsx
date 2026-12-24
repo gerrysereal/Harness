@@ -208,21 +208,28 @@ export function ChatComposer({
             {models.length === 0 ? (
               <option value="">{t.noModels}</option>
             ) : (
-              Object.entries(
-                models.reduce<Record<string, ModelPublic[]>>((acc, m) => {
-                  const group = m.provider_name || "Models";
-                  (acc[group] ??= []).push(m);
-                  return acc;
-                }, {}),
-              ).map(([group, items]) => (
-                <optgroup key={group} label={group}>
-                  {items.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.display_name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))
+              <>
+                {models.length >= 2 && (
+                  <optgroup label="Smart Router">
+                    <option value="auto">Auto (Smart Router)</option>
+                  </optgroup>
+                )}
+                {Object.entries(
+                  models.reduce<Record<string, ModelPublic[]>>((acc, m) => {
+                    const group = m.provider_name || "Models";
+                    (acc[group] ??= []).push(m);
+                    return acc;
+                  }, {}),
+                ).map(([group, items]) => (
+                  <optgroup key={group} label={group}>
+                    {items.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </>
             )}
           </select>
 

@@ -12,6 +12,10 @@ class UsageLogOut(BaseModel):
     source: str
     tokens_in: int
     tokens_out: int
+    cached_tokens: int = 0
+    tokens_saved: int = 0
+    cost_usd: float = 0.0
+    cache_layer: str = "none"
     latency_ms: int
     status: str
     created_at: datetime
@@ -22,15 +26,23 @@ class ModelUsageSummary(BaseModel):
     requests: int
     tokens_in: int
     tokens_out: int
+    cached_tokens: int = 0
+    tokens_saved: int = 0
+    cost_usd: float = 0.0
     avg_latency_ms: int
 
 
 class UserUsageSummary(BaseModel):
     today_tokens_used: int
     daily_token_quota: int
+    today_cost_usd: float = 0.0
+    daily_cost_limit_usd: float = 0.0
     rate_limit_rpm: int
     total_requests: int
     total_tokens_in: int
     total_tokens_out: int
+    total_cached_tokens: int = 0
+    total_tokens_saved: int = 0
+    total_cost_usd: float = 0.0
     by_model: list[ModelUsageSummary]
     recent: list[UsageLogOut]

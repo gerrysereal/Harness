@@ -1,7 +1,7 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Uuid
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -22,6 +22,7 @@ class User(Base):
     locale: Mapped[str] = mapped_column(String(8), nullable=False, default="id")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     daily_token_quota: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    daily_cost_limit_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     rate_limit_rpm: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

@@ -9,10 +9,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.capacity.limits import enforce_user_capacity, record_usage
+from app.capacity.limits import calculate_cost_usd, enforce_user_capacity, record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
-from app.chat.optimizer import optimize_turns, response_cache
+from app.chat.optimizer import optimize_turns, response_cache, semantic_cache
 from app.chat.provider import (
     ChatProvider,
     DeltaEvent,
@@ -20,7 +20,7 @@ from app.chat.provider import (
     ErrorEvent,
     OpenAICompatibleProvider,
 )
-from app.chat.service import get_chat_provider, resolve_model
+from app.chat.service import get_chat_provider, resolve_model_with_route
 from app.chat.sse import SSE_HEADERS, stream_with_keepalive
 from app.config import get_settings
 from app.db import get_db
@@ -110,7 +110,17 @@ async def v1_chat_completions(
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
     await enforce_user_capacity(db, user)
-    model = await resolve_model(db, payload.model, None, user_id=user.id)
+    last_user_msg = next(
+        (m.content for m in reversed(payload.messages) if m.role == "user"), ""
+    )
+    model, route_dec, _fb = await resolve_model_with_route(
+        db,
+        payload.model,
+        None,
+        user_id=user.id,
+        prompt_text=last_user_msg,
+        effort=payload.reasoning_effort or "medium",
+    )
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
     raw_turns, prompt_est, tokens_saved = _build_turns(
@@ -137,11 +147,24 @@ async def v1_chat_completions(
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts = int(time.time())
     effective_temp = payload.temperature if payload.temperature is not None else model.temperature
+    effort_val = payload.reasoning_effort or "medium"
+    single_user_v1 = sum(1 for m in payload.messages if m.role == "user") == 1
     cache_eligible = (
         opt_cfg.response_cache and not payload.tools and effective_temp <= 0.4
     )
-    cache_key = response_cache.build_key(model.id, turns) if cache_eligible else ""
+    cache_key = (
+        response_cache.build_key(model.id, turns, effort=effort_val)
+        if cache_eligible
+        else ""
+    )
     cached = response_cache.get(cache_key) if cache_eligible else None
+    cache_hit_layer = "exact" if cached is not None else "none"
+    if cached is None and cache_eligible and opt_cfg.semantic_cache and single_user_v1:
+        sem_hit, _sim = semantic_cache.lookup(model.id, effort_val, last_user_msg)
+        if sem_hit is not None:
+            cached = sem_hit
+            cache_hit_layer = "semantic"
+
     if cached is not None:
         total_saved = cached.tokens_in + cached.tokens_out + tokens_saved
         await record_usage(
@@ -150,14 +173,21 @@ async def v1_chat_completions(
             model_id=model.id,
             tokens_in=0,
             tokens_out=0,
+            tokens_saved=total_saved,
+            cost_usd=0.0,
+            cache_layer=cache_hit_layer,
             latency_ms=1,
             status_label="cache_hit",
             source="api",
         )
         cache_headers = {
             "X-Harness-Cache": "HIT",
+            "X-Harness-Cache-Layer": cache_hit_layer,
             "X-Harness-Tokens-Saved": str(total_saved),
+            "X-Harness-Model": model.id,
         }
+        if route_dec:
+            cache_headers["X-Harness-Route-Tier"] = route_dec.tier
         if payload.stream:
             async def _cached_sse() -> AsyncIterator[str]:
                 chunk_obj = {
@@ -214,7 +244,10 @@ async def v1_chat_completions(
     miss_headers = {
         "X-Harness-Cache": "MISS",
         "X-Harness-Tokens-Saved": str(tokens_saved),
+        "X-Harness-Model": model.id,
     }
+    if route_dec:
+        miss_headers["X-Harness-Route-Tier"] = route_dec.tier
 
     if payload.stream:
         async def _sse_source() -> AsyncIterator[str]:
@@ -222,6 +255,7 @@ async def v1_chat_completions(
             chunks: list[str] = []
             tokens_in = prompt_est
             tokens_out_reported: int | None = None
+            cached_tokens = 0
             status_label = "cancelled"
             ticket = model_queue.enqueue(model.id, model.concurrency_limit)
             try:
@@ -264,6 +298,8 @@ async def v1_chat_completions(
                             tokens_in = ev.prompt_tokens
                         if ev.completion_tokens is not None:
                             tokens_out_reported = ev.completion_tokens
+                        if ev.cached_tokens is not None and ev.cached_tokens > 0:
+                            cached_tokens = ev.cached_tokens
                 status_label = "ok"
                 final_obj = {
                     "id": completion_id,
@@ -291,12 +327,28 @@ async def v1_chat_completions(
                             t_out,
                             ttl_sec=opt_cfg.cache_ttl_sec,
                         )
+                        if opt_cfg.semantic_cache and single_user_v1:
+                            semantic_cache.put(
+                                model.id,
+                                effort_val,
+                                last_user_msg,
+                                full_text,
+                                tokens_in,
+                                t_out,
+                                ttl_sec=opt_cfg.cache_ttl_sec,
+                            )
+                    if cached_tokens > 0:
+                        response_cache.record_provider_cached(cached_tokens)
                     await record_usage(
                         db,
                         user_id=user.id,
                         model_id=model.id,
                         tokens_in=tokens_in,
                         tokens_out=t_out,
+                        cached_tokens=cached_tokens,
+                        tokens_saved=tokens_saved,
+                        cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
+                        cache_layer="provider" if cached_tokens > 0 else "none",
                         latency_ms=int((time.monotonic() - started) * 1000),
                         status_label=status_label,
                         source="api",
@@ -314,6 +366,7 @@ async def v1_chat_completions(
     chunks: list[str] = []
     tokens_in = prompt_est
     tokens_out_reported: int | None = None
+    cached_tokens = 0
     ticket = model_queue.enqueue(model.id, model.concurrency_limit)
     try:
         async for _pos in ticket.wait_positions():
@@ -339,6 +392,8 @@ async def v1_chat_completions(
                     tokens_in = ev.prompt_tokens
                 if ev.completion_tokens is not None:
                     tokens_out_reported = ev.completion_tokens
+                if ev.cached_tokens is not None and ev.cached_tokens > 0:
+                    cached_tokens = ev.cached_tokens
     finally:
         ticket.release()
         if ticket.granted:
@@ -348,12 +403,18 @@ async def v1_chat_completions(
                 if tokens_out_reported is not None
                 else count_tokens(full_text, model.id)
             )
+            if cached_tokens > 0:
+                response_cache.record_provider_cached(cached_tokens)
             await record_usage(
                 db,
                 user_id=user.id,
                 model_id=model.id,
                 tokens_in=tokens_in,
                 tokens_out=t_out,
+                cached_tokens=cached_tokens,
+                tokens_saved=tokens_saved,
+                cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
+                cache_layer="provider" if cached_tokens > 0 else "none",
                 latency_ms=int((time.monotonic() - started) * 1000),
                 status_label="ok",
                 source="api",
@@ -374,6 +435,16 @@ async def v1_chat_completions(
         response_cache.put(
             cache_key, content, tokens_in, final_out, ttl_sec=opt_cfg.cache_ttl_sec
         )
+        if opt_cfg.semantic_cache and single_user_v1:
+            semantic_cache.put(
+                model.id,
+                effort_val,
+                last_user_msg,
+                content,
+                tokens_in,
+                final_out,
+                ttl_sec=opt_cfg.cache_ttl_sec,
+            )
     return JSONResponse(
         {
             "id": completion_id,

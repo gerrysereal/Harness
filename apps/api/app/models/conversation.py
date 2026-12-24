@@ -17,6 +17,8 @@ class Conversation(Base):
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False, default="Percakapan baru")
     model_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    context_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    context_summary_upto_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )

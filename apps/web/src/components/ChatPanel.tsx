@@ -136,7 +136,28 @@ export function ChatPanel({
             setQueuePos(ev.data.position);
           } else if (ev.event === "meta") {
             setQueuePos(0);
-            setMeta(ev.data as unknown as ChatMeta);
+            setMeta((prev) => ({
+              ...(prev ?? {}),
+              ...(ev.data as unknown as ChatMeta),
+            }));
+          } else if (ev.event === "done") {
+            setMeta((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    cached_tokens:
+                      typeof ev.data.cached_tokens === "number"
+                        ? ev.data.cached_tokens
+                        : prev.cached_tokens,
+                    cost_usd:
+                      typeof ev.data.cost_usd === "number" ? ev.data.cost_usd : prev.cost_usd,
+                    cache_layer:
+                      typeof ev.data.cache_layer === "string"
+                        ? ev.data.cache_layer
+                        : prev.cache_layer,
+                  }
+                : prev,
+            );
           } else if (ev.event === "context_files" && Array.isArray(ev.data.files)) {
             setSeenFiles(ev.data.files as SeenFileRecord[]);
           } else if (ev.event === "guard" && Array.isArray(ev.data.findings)) {
@@ -295,6 +316,32 @@ export function ChatPanel({
         </div>
         {meta && (
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            {meta.routed_tier && (
+              <span
+                className="rounded-full border px-2 py-0.5 font-medium"
+                style={{
+                  background: "var(--accent-soft)",
+                  borderColor: "var(--accent)",
+                  color: "var(--accent)",
+                }}
+                title={meta.routed_reason || "Intelligent Model Router"}
+              >
+                Auto:{meta.routed_tier} → {meta.model_id}
+              </span>
+            )}
+            {meta.fallback_from && (
+              <span
+                className="rounded-full border px-2 py-0.5"
+                style={{
+                  background: "var(--surface-muted)",
+                  borderColor: "var(--border)",
+                  color: "var(--ink-muted)",
+                }}
+                title={`Fallback otomatis dari ${meta.fallback_from}`}
+              >
+                Fallback → {meta.model_id}
+              </span>
+            )}
             {meta.cache_hit && (
               <span
                 className="rounded-full border px-2 py-0.5 font-semibold"
@@ -304,7 +351,20 @@ export function ChatPanel({
                   color: "var(--ok)",
                 }}
               >
-                Cache HIT · 0 tok
+                Cache HIT ({meta.cache_layer || "exact"}) · 0 tok
+              </span>
+            )}
+            {(meta.cached_tokens ?? 0) > 0 && (
+              <span
+                className="rounded-full border px-2 py-0.5"
+                style={{
+                  background: "var(--surface-muted)",
+                  borderColor: "var(--border)",
+                  color: "var(--ok)",
+                }}
+                title="Provider Prompt Cache hit"
+              >
+                KV-Cache {(meta.cached_tokens ?? 0).toLocaleString()} tok
               </span>
             )}
             {(meta.tokens_saved ?? 0) > 0 && (
@@ -317,6 +377,14 @@ export function ChatPanel({
                 }}
               >
                 Hemat {(meta.tokens_saved ?? 0).toLocaleString()} tok
+              </span>
+            )}
+            {(meta.cost_usd ?? 0) > 0 && (
+              <span
+                className="rounded-full px-2 py-0.5"
+                style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
+              >
+                ${(meta.cost_usd ?? 0) < 0.01 ? (meta.cost_usd ?? 0).toFixed(4) : (meta.cost_usd ?? 0).toFixed(2)}
               </span>
             )}
             <span

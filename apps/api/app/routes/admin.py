@@ -52,6 +52,9 @@ def _to_admin_model(m: ModelConfig) -> AdminModelOut:
         temperature=m.temperature,
         supports_tools=m.supports_tools,
         concurrency_limit=m.concurrency_limit,
+        price_input_per_1m=m.price_input_per_1m,
+        price_cached_per_1m=m.price_cached_per_1m,
+        price_output_per_1m=m.price_output_per_1m,
         enabled=m.enabled,
     )
 
@@ -72,6 +75,7 @@ async def admin_list_users(
                 role=u.role,
                 is_active=u.is_active,
                 daily_token_quota=effective_daily_quota(u),
+                daily_cost_limit_usd=float(u.daily_cost_limit_usd or 0.0),
                 rate_limit_rpm=effective_user_rpm(u),
                 today_tokens_used=await get_today_tokens_used(db, u.id),
                 created_at=u.created_at,
@@ -100,6 +104,8 @@ async def admin_update_user(
         target.role = payload.role
     if payload.daily_token_quota is not None:
         target.daily_token_quota = payload.daily_token_quota
+    if payload.daily_cost_limit_usd is not None:
+        target.daily_cost_limit_usd = payload.daily_cost_limit_usd
     if payload.rate_limit_rpm is not None:
         target.rate_limit_rpm = payload.rate_limit_rpm
     await db.commit()
@@ -235,6 +241,9 @@ async def admin_create_model(
         temperature=payload.temperature,
         supports_tools=payload.supports_tools,
         concurrency_limit=payload.concurrency_limit,
+        price_input_per_1m=payload.price_input_per_1m,
+        price_cached_per_1m=payload.price_cached_per_1m,
+        price_output_per_1m=payload.price_output_per_1m,
         enabled=payload.enabled,
     )
     db.add(model)
@@ -261,6 +270,9 @@ async def admin_update_model(
         "temperature",
         "supports_tools",
         "concurrency_limit",
+        "price_input_per_1m",
+        "price_cached_per_1m",
+        "price_output_per_1m",
         "enabled",
     ):
         val = getattr(payload, field)
@@ -302,6 +314,9 @@ async def admin_usage_summary(
                 func.count(UsageLog.id),
                 func.coalesce(func.sum(UsageLog.tokens_in), 0),
                 func.coalesce(func.sum(UsageLog.tokens_out), 0),
+                func.coalesce(func.sum(UsageLog.cached_tokens), 0),
+                func.coalesce(func.sum(UsageLog.tokens_saved), 0),
+                func.coalesce(func.sum(UsageLog.cost_usd), 0.0),
                 func.coalesce(func.avg(UsageLog.latency_ms), 0),
             )
             .group_by(UsageLog.model_id)
@@ -314,7 +329,10 @@ async def admin_usage_summary(
             requests=int(row[1]),
             tokens_in=int(row[2]),
             tokens_out=int(row[3]),
-            avg_latency_ms=int(round(float(row[4]))),
+            cached_tokens=int(row[4]),
+            tokens_saved=int(row[5]),
+            cost_usd=round(float(row[6]), 6),
+            avg_latency_ms=int(round(float(row[7]))),
         )
         for row in grouped
     ]
@@ -327,6 +345,9 @@ async def admin_usage_summary(
         total_requests=sum(m.requests for m in by_model),
         total_tokens_in=sum(m.tokens_in for m in by_model),
         total_tokens_out=sum(m.tokens_out for m in by_model),
+        total_cached_tokens=sum(m.cached_tokens for m in by_model),
+        total_tokens_saved=sum(m.tokens_saved for m in by_model),
+        total_cost_usd=round(sum(m.cost_usd for m in by_model), 6),
         by_model=by_model,
         recent=[UsageLogOut.model_validate(r) for r in recent],
     )

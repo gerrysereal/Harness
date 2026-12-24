@@ -4,6 +4,10 @@ export interface UsageLogItem {
   source: string;
   tokens_in: number;
   tokens_out: number;
+  cached_tokens?: number;
+  tokens_saved?: number;
+  cost_usd?: number;
+  cache_layer?: string;
   latency_ms: number;
   status: string;
   created_at: string;
@@ -14,16 +18,24 @@ export interface ModelUsageItem {
   requests: number;
   tokens_in: number;
   tokens_out: number;
+  cached_tokens?: number;
+  tokens_saved?: number;
+  cost_usd?: number;
   avg_latency_ms: number;
 }
 
 export interface UserUsageSummary {
   today_tokens_used: number;
   daily_token_quota: number;
+  today_cost_usd?: number;
+  daily_cost_limit_usd?: number;
   rate_limit_rpm: number;
   total_requests: number;
   total_tokens_in: number;
   total_tokens_out: number;
+  total_cached_tokens?: number;
+  total_tokens_saved?: number;
+  total_cost_usd?: number;
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
 }
@@ -36,4 +48,11 @@ export function quotaPercent(used: number, quota: number): number {
 export function formatLatencyMs(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)} s`;
   return `${ms} ms`;
+}
+
+export function formatUsd(amount?: number): string {
+  const val = amount ?? 0;
+  if (val <= 0) return "$0.00";
+  if (val < 0.01) return `$${val.toFixed(4)}`;
+  return `$${val.toFixed(2)}`;
 }

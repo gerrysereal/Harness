@@ -47,6 +47,7 @@ async def execute_tool(
     *,
     mcp_dispatch: dict[str, McpToolBinding] | None = None,
     actor_role: str = "user",
+    use_tool_cache: bool = True,
 ) -> tuple[str, list[SeenFileRecord]]:
     try:
         args: dict[str, Any] = json.loads(raw_arguments) if raw_arguments.strip() else {}
@@ -59,6 +60,7 @@ async def execute_tool(
             args,
             actor_id=str(user_id),
             actor_role=actor_role,
+            use_cache=use_tool_cache,
         )
         return out, []
 

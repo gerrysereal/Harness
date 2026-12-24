@@ -20,6 +20,7 @@ export interface AdminUser {
   role: string;
   is_active: boolean;
   daily_token_quota: number;
+  daily_cost_limit_usd?: number;
   rate_limit_rpm: number;
   today_tokens_used: number;
   created_at: string;
@@ -36,6 +37,9 @@ export interface AdminModel {
   temperature?: number;
   supports_tools: boolean;
   concurrency_limit: number;
+  price_input_per_1m?: number;
+  price_cached_per_1m?: number;
+  price_output_per_1m?: number;
   enabled: boolean;
 }
 
@@ -68,6 +72,9 @@ export interface AdminUsage {
   total_requests: number;
   total_tokens_in: number;
   total_tokens_out: number;
+  total_cached_tokens?: number;
+  total_tokens_saved?: number;
+  total_cost_usd?: number;
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
 }
@@ -101,6 +108,8 @@ export interface AdminMcpServer {
 export interface AdminOptimizerSettings {
   compress_context: boolean;
   response_cache: boolean;
+  semantic_cache: boolean;
+  tool_cache: boolean;
   cache_ttl_sec: number;
   stats: {
     entries: number;
@@ -108,7 +117,20 @@ export interface AdminOptimizerSettings {
     misses: number;
     tokens_saved_cache: number;
     tokens_saved_compression: number;
+    provider_cached_tokens?: number;
+    semantic_hits?: number;
+    semantic_entries?: number;
+    tool_cache_hits?: number;
+    tool_cache_entries?: number;
   };
+}
+
+export interface AdminRouterSettings {
+  fast_model: string;
+  code_model: string;
+  reasoning_model: string;
+  vision_model: string;
+  fallback_models: string[];
 }
 
 export function maskKeyPrefix(prefix: string): string {

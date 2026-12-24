@@ -3,18 +3,33 @@
 import { FormEvent, useState } from "react";
 
 import { IconTrash } from "@/components/Icons";
-import { AdminMcpServer, AdminOptimizerSettings } from "@/lib/admin";
+import {
+  AdminMcpServer,
+  AdminModel,
+  AdminOptimizerSettings,
+  AdminRouterSettings,
+} from "@/lib/admin";
 import { apiFetch } from "@/lib/api";
 
 interface Props {
   csrf: string;
   servers: AdminMcpServer[];
   optimizer: AdminOptimizerSettings;
+  routerCfg: AdminRouterSettings;
+  models: AdminModel[];
   onChanged: () => Promise<void>;
   onError: (msg: string | null) => void;
 }
 
-export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Props) {
+export function AdminMcpTab({
+  csrf,
+  servers,
+  optimizer,
+  routerCfg,
+  models,
+  onChanged,
+  onError,
+}: Props) {
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -22,6 +37,21 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
   const [allowAll, setAllowAll] = useState(true);
   const [saving, setSaving] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [fallbackDraft, setFallbackDraft] = useState(routerCfg.fallback_models.join(", "));
+
+  async function onUpdateRouter(patch: Partial<AdminRouterSettings>) {
+    onError(null);
+    try {
+      await apiFetch("/admin/router", {
+        method: "PATCH",
+        csrfToken: csrf,
+        body: JSON.stringify(patch),
+      });
+      await onChanged();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Gagal update router");
+    }
+  }
 
   async function onUpdateOpt(patch: Partial<AdminOptimizerSettings>) {
     onError(null);
@@ -104,12 +134,88 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
         className="space-y-3 rounded-2xl border p-5"
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
+        <div>
+          <h2 className="text-sm font-semibold">Intelligent Model Router & Fallback Chain</h2>
+          <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
+            Saat user memilih <code>Auto (Smart Router)</code>, Harness otomatis memilih model terbaik
+            per jenis tugas (&lt;1 ms, 0 token tambahan) dan beralih ke fallback jika upstream error.
+          </p>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          {(
+            [
+              ["fast_model", "Fast (chat ringan / ringkasan)"],
+              ["code_model", "Code (coding / debug / audit)"],
+              ["reasoning_model", "Reasoning (arsitektur / analisis)"],
+              ["vision_model", "Vision (analisis gambar / screenshot)"],
+            ] as const
+          ).map(([field, label]) => (
+            <label key={field} className="space-y-1">
+              <span className="block font-medium">{label}</span>
+              <select
+                value={routerCfg[field]}
+                onChange={(e) => void onUpdateRouter({ [field]: e.target.value })}
+                className="w-full rounded-xl border px-3 py-2 font-mono outline-none focus:border-[var(--accent)]"
+                style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
+              >
+                <option value="">Otomatis (deteksi dari nama model)</option>
+                {models
+                  .filter((m) => m.enabled)
+                  .map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.display_name} ({m.id})
+                    </option>
+                  ))}
+              </select>
+            </label>
+          ))}
+        </div>
+
+        <div
+          className="flex flex-wrap items-end gap-2 border-t pt-3"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <label className="min-w-60 flex-1 space-y-1">
+            <span className="block font-medium">
+              Fallback Chain (urutan model cadangan, pisahkan dengan koma)
+            </span>
+            <input
+              value={fallbackDraft}
+              onChange={(e) => setFallbackDraft(e.target.value)}
+              placeholder="mis. glm-5.2, qwen3-coder:30b"
+              className="w-full rounded-xl border px-3 py-1.5 font-mono outline-none focus:border-[var(--accent)]"
+              style={{ background: "var(--bg)", borderColor: "var(--border)" }}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() =>
+              void onUpdateRouter({
+                fallback_models: fallbackDraft
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              })
+            }
+            className="rounded-xl px-4 py-2 font-semibold transition hover:opacity-90"
+            style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+          >
+            Simpan Fallback
+          </button>
+        </div>
+      </section>
+
+      <section
+        className="space-y-3 rounded-2xl border p-5"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold">Hemat Token & Response Cache (Vibe Coding)</h2>
+            <h2 className="text-sm font-semibold">Advanced 5-Layer Cache & Token Optimizer</h2>
             <p className="mt-0.5" style={{ color: "var(--ink-muted)" }}>
-              Aktif untuk chat web & endpoint `/v1/chat/completions` (OpenCode/Cursor/Cline).
-              Kompresi bersifat deterministik per pesan agar prefix KV-cache tetap maksimal.
+              Exact Cache + Semantic Cache + Context Summary Cache + Provider KV-Cache Telemetry + Tool Result Cache.
+              Aktif untuk chat web &amp; endpoint `/v1/chat/completions`.
             </p>
           </div>
           <button
@@ -118,16 +224,20 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
             className="rounded-lg border px-3 py-1.5 font-medium"
             style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
           >
-            Bersihkan Cache
+            Bersihkan Semua Cache
           </button>
         </div>
 
-        <div className="grid gap-2 sm:grid-cols-4">
+        <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
           {[
-            ["Cache Hits", `${optimizer.stats.hits} / ${optimizer.stats.hits + optimizer.stats.misses}`],
-            ["Entri Aktif", String(optimizer.stats.entries)],
-            ["Hemat (Cache)", `${optimizer.stats.tokens_saved_cache.toLocaleString()} tok`],
-            ["Hemat (Kompresi)", `${optimizer.stats.tokens_saved_compression.toLocaleString()} tok`],
+            ["Exact Cache Hits", `${optimizer.stats.hits} / ${optimizer.stats.hits + optimizer.stats.misses}`],
+            ["Semantic Hits", `${optimizer.stats.semantic_hits ?? 0} (${optimizer.stats.semantic_entries ?? 0} entri)`],
+            ["Tool Cache Hits", `${optimizer.stats.tool_cache_hits ?? 0} (${optimizer.stats.tool_cache_entries ?? 0} entri)`],
+            ["Provider KV-Cache", `${(optimizer.stats.provider_cached_tokens ?? 0).toLocaleString()} tok`],
+            [
+              "Total Hemat",
+              `${(optimizer.stats.tokens_saved_cache + optimizer.stats.tokens_saved_compression).toLocaleString()} tok`,
+            ],
           ].map(([label, val]) => (
             <div
               key={label}
@@ -146,7 +256,7 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
           className="flex items-center justify-between border-t pt-3"
           style={{ borderColor: "var(--border)" }}
         >
-          <span className="font-medium">Kompresi Konteks & Tool Output (buang ANSI/duplikat, jaga indentasi kode)</span>
+          <span className="font-medium">Kompresi Konteks &amp; Tool Output (buang ANSI/duplikat, jaga indentasi kode)</span>
           <button
             type="button"
             onClick={() => void onUpdateOpt({ compress_context: !optimizer.compress_context })}
@@ -164,7 +274,7 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
           className="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
           style={{ borderColor: "var(--border)" }}
         >
-          <span className="font-medium">Response Cache (LRU + TTL, 0 token untuk query identik)</span>
+          <span className="font-medium">Exact Response Cache (LRU + TTL, 0 token untuk query identik)</span>
           <div className="flex items-center gap-2">
             <label className="flex items-center gap-1.5" style={{ color: "var(--ink-muted)" }}>
               <span>TTL (dtk)</span>
@@ -195,6 +305,42 @@ export function AdminMcpTab({ csrf, servers, optimizer, onChanged, onError }: Pr
               {optimizer.response_cache ? "ON" : "OFF"}
             </button>
           </div>
+        </div>
+
+        <div
+          className="flex items-center justify-between border-t pt-3"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <span className="font-medium">Semantic Cache Ringan (cosine TF-IDF + trigram untuk pertanyaan mirip)</span>
+          <button
+            type="button"
+            onClick={() => void onUpdateOpt({ semantic_cache: !optimizer.semantic_cache })}
+            className="rounded-lg border px-3 py-1 font-medium"
+            style={{
+              borderColor: "var(--border)",
+              color: optimizer.semantic_cache ? "var(--ok)" : "var(--ink-muted)",
+            }}
+          >
+            {optimizer.semantic_cache ? "ON" : "OFF"}
+          </button>
+        </div>
+
+        <div
+          className="flex items-center justify-between border-t pt-3"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <span className="font-medium">Tool Result Cache (cache hasil MCP read-only seperti audit TLS/schema)</span>
+          <button
+            type="button"
+            onClick={() => void onUpdateOpt({ tool_cache: !optimizer.tool_cache })}
+            className="rounded-lg border px-3 py-1 font-medium"
+            style={{
+              borderColor: "var(--border)",
+              color: optimizer.tool_cache ? "var(--ok)" : "var(--ink-muted)",
+            }}
+          >
+            {optimizer.tool_cache ? "ON" : "OFF"}
+          </button>
         </div>
       </section>
 

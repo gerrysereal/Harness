@@ -18,6 +18,7 @@ class BudgetResult:
     budget_tokens: int
     dropped_turns: int
     summarized: bool
+    summary_text: str | None = None
 
 
 def count_tokens(text: str, model_id: str | None = None) -> int:
@@ -50,6 +51,7 @@ def fit_context_budget(
     margin: int = 256,
     system_prompt: str = SYSTEM_PROMPT,
     model_id: str | None = None,
+    cached_summary: str | None = None,
 ) -> BudgetResult:
     sys_turn = ChatTurn(role="system", content=system_prompt)
     sys_tokens = count_turn_tokens(sys_turn, model_id)
@@ -74,10 +76,15 @@ def fit_context_budget(
     dropped_count = len(history) - len(kept)
     messages: list[ChatTurn] = [sys_turn]
     summarized = False
+    summary_text: str | None = None
     if dropped_count > 0:
         spare = remaining - used
         if spare >= 48:
-            summary_turn = _compact_summary(history[:dropped_count], spare - 8, model_id)
+            if cached_summary and count_tokens(cached_summary, model_id) <= spare - 8:
+                summary_turn = ChatTurn(role="system", content=cached_summary)
+            else:
+                summary_turn = _compact_summary(history[:dropped_count], spare - 8, model_id)
+            summary_text = summary_turn.content
             messages.append(summary_turn)
             used += count_turn_tokens(summary_turn, model_id)
             summarized = True
@@ -89,4 +96,5 @@ def fit_context_budget(
         budget_tokens=budget,
         dropped_turns=dropped_count,
         summarized=summarized,
+        summary_text=summary_text,
     )

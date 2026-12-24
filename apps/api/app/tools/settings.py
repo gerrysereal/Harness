@@ -19,7 +19,15 @@ ALL_GUARD_KEYS = (KEY_GUARD_REDACT, KEY_GUARD_INJECTION, KEY_GUARD_OUTPUT)
 KEY_OPT_COMPRESS = "opt_compress_context"
 KEY_OPT_CACHE = "opt_response_cache"
 KEY_OPT_CACHE_TTL = "opt_cache_ttl_sec"
-ALL_OPT_KEYS = (KEY_OPT_COMPRESS, KEY_OPT_CACHE, KEY_OPT_CACHE_TTL)
+KEY_OPT_SEMANTIC_CACHE = "opt_semantic_cache"
+KEY_OPT_TOOL_CACHE = "opt_tool_cache"
+ALL_OPT_KEYS = (
+    KEY_OPT_COMPRESS,
+    KEY_OPT_CACHE,
+    KEY_OPT_CACHE_TTL,
+    KEY_OPT_SEMANTIC_CACHE,
+    KEY_OPT_TOOL_CACHE,
+)
 
 InjectionMode = Literal["off", "warn", "block"]
 
@@ -29,6 +37,8 @@ class OptimizerSettings:
     compress_context: bool = True
     response_cache: bool = True
     cache_ttl_sec: int = 600
+    semantic_cache: bool = True
+    tool_cache: bool = True
 
 
 @dataclass(frozen=True)
@@ -139,6 +149,8 @@ async def get_optimizer_settings(db: AsyncSession) -> OptimizerSettings:
         compress_context=mapping.get(KEY_OPT_COMPRESS, "true") == "true",
         response_cache=mapping.get(KEY_OPT_CACHE, "true") == "true",
         cache_ttl_sec=ttl,
+        semantic_cache=mapping.get(KEY_OPT_SEMANTIC_CACHE, "true") == "true",
+        tool_cache=mapping.get(KEY_OPT_TOOL_CACHE, "true") == "true",
     )
 
 
@@ -148,6 +160,8 @@ async def update_optimizer_settings(
     compress_context: bool | None = None,
     response_cache: bool | None = None,
     cache_ttl_sec: int | None = None,
+    semantic_cache: bool | None = None,
+    tool_cache: bool | None = None,
 ) -> OptimizerSettings:
     updates: dict[str, str | None] = {
         KEY_OPT_COMPRESS: (
@@ -158,6 +172,12 @@ async def update_optimizer_settings(
         ),
         KEY_OPT_CACHE_TTL: (
             None if cache_ttl_sec is None else str(max(30, min(86_400, cache_ttl_sec)))
+        ),
+        KEY_OPT_SEMANTIC_CACHE: (
+            None if semantic_cache is None else ("true" if semantic_cache else "false")
+        ),
+        KEY_OPT_TOOL_CACHE: (
+            None if tool_cache is None else ("true" if tool_cache else "false")
         ),
     }
     for key, val in updates.items():

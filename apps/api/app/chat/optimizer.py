@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 
 from app.chat.budget import ChatTurn, count_tokens
@@ -207,11 +208,12 @@ class ResponseCache:
         self.misses = 0
         self.tokens_saved_cache = 0
         self.tokens_saved_compression = 0
+        self.provider_cached_tokens = 0
 
     @staticmethod
-    def build_key(model_id: str, turns: list[ChatTurn]) -> str:
+    def build_key(model_id: str, turns: list[ChatTurn], effort: str = "medium") -> str:
         payload = json.dumps(
-            {"m": model_id, "t": [(t.role, t.content) for t in turns]},
+            {"m": model_id, "e": effort, "t": [(t.role, t.content) for t in turns]},
             separators=(",", ":"),
             ensure_ascii=False,
         )
@@ -258,6 +260,9 @@ class ResponseCache:
     def record_compression_saved(self, tokens: int) -> None:
         self.tokens_saved_compression += max(0, tokens)
 
+    def record_provider_cached(self, tokens: int) -> None:
+        self.provider_cached_tokens += max(0, tokens)
+
     def stats(self) -> dict[str, int]:
         now = time.monotonic()
         expired = [k for k, v in self._store.items() if v.expires_at < now]
@@ -269,7 +274,189 @@ class ResponseCache:
             "misses": self.misses,
             "tokens_saved_cache": self.tokens_saved_cache,
             "tokens_saved_compression": self.tokens_saved_compression,
+            "provider_cached_tokens": self.provider_cached_tokens,
+            "semantic_hits": semantic_cache.hits,
+            "semantic_entries": len(semantic_cache._store),
+            "tool_cache_hits": tool_result_cache.hits,
+            "tool_cache_entries": len(tool_result_cache._store),
         }
 
 
+_NORM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _vectorize_text(text: str) -> tuple[Counter[str], float]:
+    norm = " ".join(_NORM_TOKEN_RE.findall((text or "").lower()))
+    if not norm:
+        return Counter(), 0.0
+    feats: Counter[str] = Counter()
+    for word in norm.split():
+        feats[f"w:{word}"] += 2
+    compact = norm.replace(" ", "_")
+    for i in range(max(0, len(compact) - 2)):
+        feats[f"g:{compact[i : i + 3]}"] += 1
+    mag = math.sqrt(sum(v * v for v in feats.values()))
+    return feats, mag
+
+
+def _cosine(a: Counter[str], norm_a: float, b: Counter[str], norm_b: float) -> float:
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    small, large = (a, b) if len(a) <= len(b) else (b, a)
+    dot = sum(v * large.get(k, 0) for k, v in small.items())
+    return dot / (norm_a * norm_b)
+
+
+@dataclass
+class _SemanticEntry:
+    scope: str
+    vec: Counter[str]
+    norm: float
+    reply: CachedReply
+
+
+class SemanticCache:
+    """Lightweight TF-IDF / char-trigram cosine cache (< 2 ms, zero ML RAM overhead)."""
+
+    def __init__(self, max_entries: int = 192, threshold: float = 0.86) -> None:
+        self._max_entries = max_entries
+        self._threshold = threshold
+        self._store: OrderedDict[str, _SemanticEntry] = OrderedDict()
+        self.hits = 0
+
+    def lookup(
+        self, model_id: str, effort: str, prompt_text: str
+    ) -> tuple[CachedReply | None, float]:
+        if len(prompt_text.strip()) < 12:
+            return None, 0.0
+        now = time.monotonic()
+        scope = f"{model_id}:{effort}"
+        q_vec, q_norm = _vectorize_text(prompt_text)
+        if q_norm <= 0.0:
+            return None, 0.0
+        best_key: str | None = None
+        best_score = 0.0
+        expired: list[str] = []
+        for k, entry in self._store.items():
+            if entry.reply.expires_at < now:
+                expired.append(k)
+                continue
+            if entry.scope != scope:
+                continue
+            score = _cosine(q_vec, q_norm, entry.vec, entry.norm)
+            if score >= self._threshold and score > best_score:
+                best_score = score
+                best_key = k
+        for k in expired:
+            del self._store[k]
+        if best_key is None:
+            return None, 0.0
+        matched = self._store[best_key]
+        self._store.move_to_end(best_key)
+        self.hits += 1
+        response_cache.tokens_saved_cache += (
+            matched.reply.tokens_in + matched.reply.tokens_out
+        )
+        return matched.reply, best_score
+
+    def put(
+        self,
+        model_id: str,
+        effort: str,
+        prompt_text: str,
+        content: str,
+        tokens_in: int,
+        tokens_out: int,
+        ttl_sec: int = 600,
+    ) -> None:
+        if len(prompt_text.strip()) < 12 or not content or ttl_sec <= 0:
+            return
+        vec, norm = _vectorize_text(prompt_text)
+        if norm <= 0.0:
+            return
+        scope = f"{model_id}:{effort}"
+        key = hashlib.sha256(f"{scope}:{prompt_text.strip().lower()}".encode()).hexdigest()
+        self._store[key] = _SemanticEntry(
+            scope=scope,
+            vec=vec,
+            norm=norm,
+            reply=CachedReply(
+                content=content,
+                tokens_in=max(0, tokens_in),
+                tokens_out=max(0, tokens_out),
+                expires_at=time.monotonic() + ttl_sec,
+            ),
+        )
+        self._store.move_to_end(key)
+        while len(self._store) > self._max_entries:
+            self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+
+@dataclass
+class _ToolCacheEntry:
+    output: str
+    expires_at: float
+
+
+class ToolResultCache:
+    """In-process LRU + TTL cache for read-only MCP tool outputs."""
+
+    CACHEABLE_TOOLS: frozenset[str] = frozenset(
+        {
+            "validate_sql_schema",
+            "audit_web_target",
+            "probe_web_endpoint",
+            "list_repo_files",
+            "search_repo_code",
+            "read_repo_file",
+            "audit_github_repo",
+        }
+    )
+
+    def __init__(self, max_entries: int = 128) -> None:
+        self._max_entries = max_entries
+        self._store: OrderedDict[str, _ToolCacheEntry] = OrderedDict()
+        self.hits = 0
+
+    @staticmethod
+    def build_key(server_id: str, tool_name: str, arguments: dict[str, object]) -> str:
+        raw = json.dumps(
+            {"s": server_id, "t": tool_name, "a": arguments},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def get(self, key: str) -> str | None:
+        now = time.monotonic()
+        item = self._store.get(key)
+        if item is None:
+            return None
+        if item.expires_at < now:
+            del self._store[key]
+            return None
+        self._store.move_to_end(key)
+        self.hits += 1
+        return item.output
+
+    def put(self, key: str, output: str, ttl_sec: int = 300) -> None:
+        if not output or ttl_sec <= 0:
+            return
+        self._store[key] = _ToolCacheEntry(
+            output=output, expires_at=time.monotonic() + ttl_sec
+        )
+        self._store.move_to_end(key)
+        while len(self._store) > self._max_entries:
+            self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+
 response_cache = ResponseCache()
+semantic_cache = SemanticCache()
+tool_result_cache = ToolResultCache()

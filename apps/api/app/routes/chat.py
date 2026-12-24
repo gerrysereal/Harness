@@ -12,11 +12,12 @@ from app.chat.service import (
     generate_sse_reply,
     get_chat_provider,
     load_active_messages,
-    resolve_model,
+    resolve_model_with_route,
 )
 from app.chat.sse import SSE_HEADERS, stream_with_keepalive
 from app.config import get_settings
 from app.db import get_db
+from app.files.context import load_attached_images
 from app.models import Conversation, Message
 from app.models.user import utcnow
 from app.schemas.chat import ChatRequest, EditMessageRequest, RegenerateRequest
@@ -47,8 +48,17 @@ async def stream_chat(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
-    conv.model_id = model.id
+    imgs = await load_attached_images(db, conv.id, auth.user.id, max_images=1)
+    model, route_dec, fb_chain = await resolve_model_with_route(
+        db,
+        payload.model_id,
+        conv.model_id,
+        user_id=auth.user.id,
+        prompt_text=payload.content,
+        has_images=bool(imgs),
+        effort=payload.effort,
+    )
+    conv.model_id = payload.model_id if payload.model_id == "auto" else model.id
     if conv.title in ("Percakapan baru", "New conversation"):
         conv.title = payload.content.strip().splitlines()[0][:80] or conv.title
 
@@ -64,7 +74,15 @@ async def stream_chat(
     await db.commit()
 
     raw_stream = generate_sse_reply(
-        db, conv, auth.user.id, model, provider, user_role=auth.user.role, effort=payload.effort
+        db,
+        conv,
+        auth.user.id,
+        model,
+        provider,
+        user_role=auth.user.role,
+        effort=payload.effort,
+        route_decision=route_dec,
+        fallback_models=fb_chain,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -81,10 +99,20 @@ async def regenerate_reply(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
     active = await load_active_messages(db, conv.id, auth.user.id)
     if not active:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No messages to retry")
+    last_user_text = next((m.content for m in reversed(active) if m.role == "user"), "")
+    imgs = await load_attached_images(db, conv.id, auth.user.id, max_images=1)
+    model, route_dec, fb_chain = await resolve_model_with_route(
+        db,
+        payload.model_id,
+        conv.model_id,
+        user_id=auth.user.id,
+        prompt_text=last_user_text,
+        has_images=bool(imgs),
+        effort=payload.effort,
+    )
     if active[-1].role == "assistant":
         active[-1].is_active = False
         await db.commit()
@@ -98,6 +126,8 @@ async def regenerate_reply(
         user_role=auth.user.role,
         bypass_cache=True,
         effort=payload.effort,
+        route_decision=route_dec,
+        fallback_models=fb_chain,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -115,7 +145,16 @@ async def edit_and_rerun(
 ) -> StreamingResponse:
     await enforce_user_capacity(db, auth.user)
     conv = await _get_owned_conv(db, conv_id, auth.user.id)
-    model = await resolve_model(db, payload.model_id, conv.model_id, user_id=auth.user.id)
+    imgs = await load_attached_images(db, conv.id, auth.user.id, max_images=1)
+    model, route_dec, fb_chain = await resolve_model_with_route(
+        db,
+        payload.model_id,
+        conv.model_id,
+        user_id=auth.user.id,
+        prompt_text=payload.content,
+        has_images=bool(imgs),
+        effort=payload.effort,
+    )
     active = await load_active_messages(db, conv.id, auth.user.id)
     target_idx = next(
         (i for i, m in enumerate(active) if m.id == msg_id and m.role == "user"),
@@ -133,13 +172,21 @@ async def edit_and_rerun(
         content=payload.content,
         token_count=count_tokens(payload.content, model.id),
     )
-    conv.model_id = model.id
+    conv.model_id = payload.model_id if payload.model_id == "auto" else model.id
     conv.updated_at = utcnow()
     db.add(edited)
     await db.commit()
 
     raw_stream = generate_sse_reply(
-        db, conv, auth.user.id, model, provider, user_role=auth.user.role, effort=payload.effort
+        db,
+        conv,
+        auth.user.id,
+        model,
+        provider,
+        user_role=auth.user.role,
+        effort=payload.effort,
+        route_decision=route_dec,
+        fallback_models=fb_chain,
     )
     wrapped = stream_with_keepalive(raw_stream, request, get_settings().sse_keepalive_sec)
     return StreamingResponse(wrapped, media_type="text/event-stream", headers=SSE_HEADERS)

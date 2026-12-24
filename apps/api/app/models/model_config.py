@@ -34,6 +34,9 @@ class ModelConfig(Base):
     temperature: Mapped[float] = mapped_column(Float, nullable=False, default=0.3)
     supports_tools: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     concurrency_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    price_input_per_1m: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    price_cached_per_1m: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    price_output_per_1m: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

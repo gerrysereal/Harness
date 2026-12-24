@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.chat.optimizer import response_cache
+from app.chat.optimizer import response_cache, semantic_cache, tool_result_cache
+from app.chat.router import get_router_settings, update_router_settings
 from app.db import get_db
 from app.models.mcp_server import McpServer
 from app.security.crypto import encrypt_secret
@@ -38,7 +39,17 @@ class McpServerUpdate(BaseModel):
 class OptimizerUpdate(BaseModel):
     compress_context: bool | None = None
     response_cache: bool | None = None
+    semantic_cache: bool | None = None
+    tool_cache: bool | None = None
     cache_ttl_sec: int | None = Field(default=None, ge=30, le=86_400)
+
+
+class RouterSettingsUpdate(BaseModel):
+    fast_model: str | None = Field(default=None, max_length=120)
+    code_model: str | None = Field(default=None, max_length=120)
+    reasoning_model: str | None = Field(default=None, max_length=120)
+    vision_model: str | None = Field(default=None, max_length=120)
+    fallback_models: list[str] | None = None
 
 
 def _serialize_mcp(srv: McpServer) -> dict[str, Any]:
@@ -153,6 +164,8 @@ async def get_optimizer(
     return {
         "compress_context": cfg.compress_context,
         "response_cache": cfg.response_cache,
+        "semantic_cache": cfg.semantic_cache,
+        "tool_cache": cfg.tool_cache,
         "cache_ttl_sec": cfg.cache_ttl_sec,
         "stats": response_cache.stats(),
     }
@@ -168,11 +181,15 @@ async def patch_optimizer(
         db,
         compress_context=payload.compress_context,
         response_cache=payload.response_cache,
+        semantic_cache=payload.semantic_cache,
+        tool_cache=payload.tool_cache,
         cache_ttl_sec=payload.cache_ttl_sec,
     )
     return {
         "compress_context": cfg.compress_context,
         "response_cache": cfg.response_cache,
+        "semantic_cache": cfg.semantic_cache,
+        "tool_cache": cfg.tool_cache,
         "cache_ttl_sec": cfg.cache_ttl_sec,
         "stats": response_cache.stats(),
     }
@@ -183,4 +200,32 @@ async def clear_optimizer_cache(
     _auth: AuthContext = Depends(require_admin_csrf),
 ) -> dict[str, Any]:
     response_cache.clear()
+    semantic_cache.clear()
+    tool_result_cache.clear()
     return {"cleared": True, "stats": response_cache.stats()}
+
+
+@router.get("/router")
+async def get_router_config(
+    _auth: AuthContext = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    cfg = await get_router_settings(db)
+    return cfg.to_dict()
+
+
+@router.patch("/router")
+async def patch_router_config(
+    payload: RouterSettingsUpdate,
+    _auth: AuthContext = Depends(require_admin_csrf),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    cfg = await update_router_settings(
+        db,
+        fast_model=payload.fast_model,
+        code_model=payload.code_model,
+        reasoning_model=payload.reasoning_model,
+        vision_model=payload.vision_model,
+        fallback_models=payload.fallback_models,
+    )
+    return cfg.to_dict()

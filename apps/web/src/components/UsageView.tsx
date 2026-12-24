@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { AuthResponse, apiFetch } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
-import { UserUsageSummary, formatLatencyMs, quotaPercent } from "@/lib/usage";
+import { UserUsageSummary, formatLatencyMs, formatUsd, quotaPercent } from "@/lib/usage";
 
 export function UsageView() {
   const router = useRouter();
@@ -87,7 +87,30 @@ export function UsageView() {
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
           {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total: {data.total_requests} req
+          {(data.daily_cost_limit_usd ?? 0) > 0 && (
+            <>
+              {" "}· Budget hari ini: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
+            </>
+          )}
         </p>
+        <div className="mt-3 grid gap-2 sm:grid-cols-3 text-xs">
+          <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Estimasi Biaya Total</span>
+            <p className="mt-0.5 font-mono font-semibold">{formatUsd(data.total_cost_usd)}</p>
+          </div>
+          <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache</span>
+            <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
+              {(data.total_cached_tokens ?? 0).toLocaleString()} tok
+            </p>
+          </div>
+          <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat</span>
+            <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
+              {(data.total_tokens_saved ?? 0).toLocaleString()} tok
+            </p>
+          </div>
+        </div>
       </section>
 
       <section
@@ -107,7 +130,9 @@ export function UsageView() {
                   <th className="py-1.5">Model</th>
                   <th className="py-1.5">Req</th>
                   <th className="py-1.5">In</th>
+                  <th className="py-1.5">Cached</th>
                   <th className="py-1.5">Out</th>
+                  <th className="py-1.5">Biaya</th>
                   <th className="py-1.5">Avg</th>
                 </tr>
               </thead>
@@ -116,8 +141,10 @@ export function UsageView() {
                   <tr key={m.model_id} className="border-b last:border-0" style={{ borderColor: "var(--border)" }}>
                     <td className="py-2 font-mono">{m.model_id}</td>
                     <td className="py-2">{m.requests}</td>
-                    <td className="py-2">{m.tokens_in}</td>
-                    <td className="py-2">{m.tokens_out}</td>
+                    <td className="py-2">{m.tokens_in.toLocaleString()}</td>
+                    <td className="py-2" style={{ color: "var(--ok)" }}>{(m.cached_tokens ?? 0).toLocaleString()}</td>
+                    <td className="py-2">{m.tokens_out.toLocaleString()}</td>
+                    <td className="py-2 font-mono">{formatUsd(m.cost_usd)}</td>
                     <td className="py-2">{formatLatencyMs(m.avg_latency_ms)}</td>
                   </tr>
                 ))}
@@ -142,7 +169,11 @@ export function UsageView() {
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
                 <span className="font-mono">{r.model_id}</span>
                 <span style={{ color: "var(--ink-muted)" }}>
-                  {r.tokens_in} in / {r.tokens_out} out · {formatLatencyMs(r.latency_ms)} · {r.status}
+                  {r.tokens_in} in / {r.tokens_out} out
+                  {(r.cached_tokens ?? 0) > 0 ? ` · ${r.cached_tokens} cached` : ""}
+                  {(r.cost_usd ?? 0) > 0 ? ` · ${formatUsd(r.cost_usd)}` : ""}
+                  {r.cache_layer && r.cache_layer !== "none" ? ` · [${r.cache_layer}]` : ""}
+                  {" "}· {formatLatencyMs(r.latency_ms)} · {r.status}
                 </span>
               </li>
             ))}

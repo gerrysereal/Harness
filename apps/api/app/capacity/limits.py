@@ -6,10 +6,33 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import UsageLog, User
+from app.models import ModelConfig, UsageLog, User
 from app.security.rate_limit import SlidingWindowLimiter
 
 user_chat_limiter = SlidingWindowLimiter()
+
+
+def calculate_cost_usd(
+    model: ModelConfig,
+    tokens_in: int,
+    cached_tokens: int,
+    tokens_out: int,
+) -> float:
+    """Compute USD cost taking provider cached-token discount into account."""
+    safe_in = max(0, tokens_in)
+    safe_cached = min(safe_in, max(0, cached_tokens))
+    billable_uncached = max(0, safe_in - safe_cached)
+    cached_rate = (
+        model.price_cached_per_1m
+        if model.price_cached_per_1m > 0
+        else model.price_input_per_1m
+    )
+    cost = (
+        billable_uncached * max(0.0, model.price_input_per_1m)
+        + safe_cached * max(0.0, cached_rate)
+        + max(0, tokens_out) * max(0.0, model.price_output_per_1m)
+    ) / 1_000_000.0
+    return round(cost, 8)
 
 
 def effective_user_rpm(user: User) -> int:
@@ -40,6 +63,18 @@ async def get_today_tokens_used(db: AsyncSession, user_id: uuid.UUID) -> int:
     return int(total or 0)
 
 
+async def get_today_cost_usd(db: AsyncSession, user_id: uuid.UUID) -> float:
+    now = datetime.now(UTC)
+    day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+    total = await db.scalar(
+        select(func.coalesce(func.sum(UsageLog.cost_usd), 0.0)).where(
+            UsageLog.user_id == user_id,
+            UsageLog.created_at >= day_start,
+        )
+    )
+    return float(total or 0.0)
+
+
 async def enforce_user_capacity(db: AsyncSession, user: User) -> None:
     enforce_user_rate_limit(user)
     used = await get_today_tokens_used(db, user.id)
@@ -49,6 +84,13 @@ async def enforce_user_capacity(db: AsyncSession, user: User) -> None:
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Daily token quota exceeded",
         )
+    if user.daily_cost_limit_usd > 0:
+        today_cost = await get_today_cost_usd(db, user.id)
+        if today_cost >= user.daily_cost_limit_usd:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Daily budget limit exceeded",
+            )
 
 
 async def record_usage(
@@ -62,6 +104,10 @@ async def record_usage(
     status_label: str = "ok",
     conversation_id: uuid.UUID | None = None,
     source: str = "web",
+    cached_tokens: int = 0,
+    tokens_saved: int = 0,
+    cost_usd: float = 0.0,
+    cache_layer: str = "none",
 ) -> UsageLog:
     row = UsageLog(
         user_id=user_id,
@@ -70,6 +116,10 @@ async def record_usage(
         source=source,
         tokens_in=max(0, tokens_in),
         tokens_out=max(0, tokens_out),
+        cached_tokens=max(0, cached_tokens),
+        tokens_saved=max(0, tokens_saved),
+        cost_usd=max(0.0, cost_usd),
+        cache_layer=cache_layer[:24],
         latency_ms=max(0, latency_ms),
         status=status_label,
     )

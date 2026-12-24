@@ -32,6 +32,7 @@ class ToolCallDeltaEvent:
 class DoneEvent:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -188,10 +189,17 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
             )
     usage = data.get("usage")
     if isinstance(usage, dict):
+        cached: int | None = None
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            cached = int(details["cached_tokens"])
+        elif isinstance(usage.get("prompt_cache_hit_tokens"), int):
+            cached = int(usage["prompt_cache_hit_tokens"])
         events.append(
             DoneEvent(
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
+                cached_tokens=cached,
             )
         )
     return events

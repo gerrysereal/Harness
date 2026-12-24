@@ -14,6 +14,7 @@ class AdminUserOut(BaseModel):
     role: str
     is_active: bool
     daily_token_quota: int
+    daily_cost_limit_usd: float = 0.0
     rate_limit_rpm: int
     today_tokens_used: int
     created_at: datetime
@@ -23,6 +24,7 @@ class AdminUserUpdate(BaseModel):
     is_active: bool | None = None
     role: Literal["user", "admin"] | None = None
     daily_token_quota: int | None = Field(default=None, ge=1, le=50_000_000)
+    daily_cost_limit_usd: float | None = Field(default=None, ge=0.0, le=10_000.0)
     rate_limit_rpm: int | None = Field(default=None, ge=1, le=10_000)
 
 
@@ -36,6 +38,9 @@ class AdminModelCreate(BaseModel):
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     supports_tools: bool = False
     concurrency_limit: int = Field(default=1, ge=1, le=100)
+    price_input_per_1m: float = Field(default=0.0, ge=0.0, le=1000.0)
+    price_cached_per_1m: float = Field(default=0.0, ge=0.0, le=1000.0)
+    price_output_per_1m: float = Field(default=0.0, ge=0.0, le=1000.0)
     enabled: bool = True
 
 
@@ -48,6 +53,9 @@ class AdminModelUpdate(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     supports_tools: bool | None = None
     concurrency_limit: int | None = Field(default=None, ge=1, le=100)
+    price_input_per_1m: float | None = Field(default=None, ge=0.0, le=1000.0)
+    price_cached_per_1m: float | None = Field(default=None, ge=0.0, le=1000.0)
+    price_output_per_1m: float | None = Field(default=None, ge=0.0, le=1000.0)
     enabled: bool | None = None
 
 
@@ -64,6 +72,9 @@ class AdminModelOut(BaseModel):
     temperature: float = 0.3
     supports_tools: bool
     concurrency_limit: int
+    price_input_per_1m: float = 0.0
+    price_cached_per_1m: float = 0.0
+    price_output_per_1m: float = 0.0
     enabled: bool
 
 
@@ -73,6 +84,9 @@ class AdminUsageSummary(BaseModel):
     total_requests: int
     total_tokens_in: int
     total_tokens_out: int
+    total_cached_tokens: int = 0
+    total_tokens_saved: int = 0
+    total_cost_usd: float = 0.0
     by_model: list[ModelUsageSummary]
     recent: list[UsageLogOut]
 

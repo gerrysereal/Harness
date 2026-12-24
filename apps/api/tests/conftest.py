@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.capacity.limits import user_chat_limiter
 from app.capacity.queue import model_queue
+from app.chat.optimizer import response_cache, semantic_cache, tool_result_cache
 from app.db import Base, get_db
 from app.main import create_app
 from app.security.rate_limit import auth_limiter
@@ -37,6 +38,9 @@ async def client(
     auth_limiter.reset()
     user_chat_limiter.reset()
     model_queue.reset()
+    response_cache.clear()
+    semantic_cache.clear()
+    tool_result_cache.clear()
     test_app = create_app()
 
     async def _override_db() -> AsyncGenerator[AsyncSession, None]:
