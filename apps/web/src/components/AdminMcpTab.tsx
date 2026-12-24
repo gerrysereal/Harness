@@ -34,7 +34,7 @@ export function AdminMcpTab({
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [allowedTools, setAllowedTools] = useState("");
-  const [allowAll, setAllowAll] = useState(true);
+  const [allowAll, setAllowAll] = useState(false);
   const [saving, setSaving] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [fallbackDraft, setFallbackDraft] = useState(routerCfg.fallback_models.join(", "));

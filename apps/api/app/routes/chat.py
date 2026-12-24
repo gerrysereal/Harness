@@ -5,7 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.capacity.limits import enforce_user_capacity
+from app.capacity.limits import enforce_user_capacity, get_capacity_auth
 from app.chat.budget import count_tokens
 from app.chat.orchestrator import generate_agent_sse_reply
 from app.chat.provider import ChatProvider
@@ -22,7 +22,7 @@ from app.files.context import load_attached_images
 from app.models import Conversation, Message
 from app.models.user import utcnow
 from app.schemas.chat import ChatRequest, EditMessageRequest, RegenerateRequest
-from app.security.deps import AuthContext, require_csrf
+from app.security.deps import AuthContext
 from app.security.guard import guard_cooldown, log_guard_incident
 
 router = APIRouter(prefix="/conversations/{conv_id}", tags=["chat"])
@@ -45,9 +45,7 @@ async def _enforce_guard_cooldown(db: AsyncSession, user_id: uuid.UUID) -> None:
         )
 
 
-async def _get_owned_conv(
-    db: AsyncSession, conv_id: uuid.UUID, user_id: uuid.UUID
-) -> Conversation:
+async def _get_owned_conv(db: AsyncSession, conv_id: uuid.UUID, user_id: uuid.UUID) -> Conversation:
     conv = await db.scalar(
         select(Conversation).where(Conversation.id == conv_id, Conversation.user_id == user_id)
     )
@@ -61,7 +59,7 @@ async def stream_chat(
     conv_id: uuid.UUID,
     payload: ChatRequest,
     request: Request,
-    auth: AuthContext = Depends(require_csrf),
+    auth: AuthContext = Depends(get_capacity_auth),
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:
@@ -127,7 +125,7 @@ async def regenerate_reply(
     conv_id: uuid.UUID,
     payload: RegenerateRequest,
     request: Request,
-    auth: AuthContext = Depends(require_csrf),
+    auth: AuthContext = Depends(get_capacity_auth),
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:
@@ -175,7 +173,7 @@ async def edit_and_rerun(
     msg_id: uuid.UUID,
     payload: EditMessageRequest,
     request: Request,
-    auth: AuthContext = Depends(require_csrf),
+    auth: AuthContext = Depends(get_capacity_auth),
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse:

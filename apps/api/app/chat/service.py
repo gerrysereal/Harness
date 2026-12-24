@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -69,9 +70,7 @@ async def resolve_model(
     *,
     user_id: uuid.UUID | None = None,
 ) -> ModelConfig:
-    model, _, _ = await resolve_model_with_route(
-        db, requested_id, fallback_id, user_id=user_id
-    )
+    model, _, _ = await resolve_model_with_route(db, requested_id, fallback_id, user_id=user_id)
     return model
 
 
@@ -117,9 +116,7 @@ async def resolve_model_with_route(
 
     router_cfg = await get_router_settings(db)
     if target_id == "auto":
-        decision = classify_prompt_tier(
-            prompt_text, has_images=has_images, effort=effort
-        )
+        decision = classify_prompt_tier(prompt_text, has_images=has_images, effort=effort)
         chosen = pick_routed_model(available, decision, router_cfg)
         chain = build_fallback_chain(chosen, available, router_cfg)
         return chosen, decision, chain
@@ -154,9 +151,7 @@ def _stream_from_provider(
     *,
     max_tokens_override: int | None = None,
     reasoning_effort: str | None = None,
-) -> AsyncIterator[
-    DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
-]:
+) -> AsyncIterator[DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent]:
     if isinstance(provider, OpenAICompatibleProvider):
         return provider.stream_chat(
             model=model,
@@ -168,9 +163,7 @@ def _stream_from_provider(
     return provider.stream_chat(model=model, messages=messages, tools=tools)
 
 
-def _resolve_effort_limits(
-    model: ModelConfig, effort: str, margin: int
-) -> tuple[int, int]:
+def _resolve_effort_limits(model: ModelConfig, effort: str, margin: int) -> tuple[int, int]:
     """Return (effective_context_limit, effective_max_output) for low/medium/high."""
     if effort == "low":
         max_out = min(model.max_output, 1536)
@@ -272,9 +265,7 @@ async def generate_sse_reply(
         else:
             turns.append(ChatTurn(role=m.role, content=m.content))
 
-    eff_ctx, eff_max_out = _resolve_effort_limits(
-        model, effort, settings.context_margin_tokens
-    )
+    eff_ctx, eff_max_out = _resolve_effort_limits(model, effort, settings.context_margin_tokens)
     usable_budget = max(256, eff_ctx - eff_max_out - settings.context_margin_tokens)
     file_context, seen_files = await build_attached_file_context(
         db, conv.id, user_id, max_file_tokens=int(usable_budget * 0.4)
@@ -371,9 +362,7 @@ async def generate_sse_reply(
     tool_flags = await get_tool_flags(db)
     mcp_schemas: list[dict[str, object]] = []
     mcp_dispatch: dict[str, McpToolBinding] = {}
-    latest_user_prompt = next(
-        (t.content for t in reversed(convo_turns) if t.role == "user"), ""
-    )
+    latest_user_prompt = next((t.content for t in reversed(convo_turns) if t.role == "user"), "")
     if model.supports_tools:
         all_mcp_schemas, mcp_dispatch = await load_allowed_mcp_tools(db, user_role=user_role)
         if opt_cfg.compress_context:
@@ -384,9 +373,7 @@ async def generate_sse_reply(
         else:
             mcp_schemas = all_mcp_schemas
     tools = (
-        build_enabled_tool_schemas(
-            tool_flags, has_files=bool(seen_files), mcp_schemas=mcp_schemas
-        )
+        build_enabled_tool_schemas(tool_flags, has_files=bool(seen_files), mcp_schemas=mcp_schemas)
         if model.supports_tools
         else None
     )
@@ -397,28 +384,63 @@ async def generate_sse_reply(
         and not seen_files
         and not attached_images
         and not rag_hits
+        and not tools
         and model.temperature <= 0.4
     )
+    namespace = json.dumps(
+        [
+            "web",
+            str(user_id),
+            user_role,
+            str(model.updated_at),
+            model.base_url,
+            model.api_key_encrypted,
+            model.effective_upstream_id,
+            model.temperature,
+            eff_max_out,
+            repr(guard_cfg),
+        ],
+        separators=(",", ":"),
+    )
+    semantic_eligible = (
+        opt_cfg.semantic_cache
+        and single_turn_advisory
+        and bool(convo_turns)
+        and convo_turns[-1].role == "user"
+    )
+    semantic_namespace = (
+        response_cache.build_key(model.id, convo_turns[:-1], effort=effort, namespace=namespace)
+        if cache_eligible and semantic_eligible
+        else ""
+    )
     cache_key = (
-        response_cache.build_key(model.id, convo_turns, effort=effort)
+        response_cache.build_key(model.id, convo_turns, effort=effort, namespace=namespace)
         if cache_eligible
         else ""
     )
     cached = response_cache.get(cache_key) if (cache_eligible and not bypass_cache) else None
     cache_hit_layer = "exact" if cached is not None else "none"
-    if (
-        cached is None
-        and cache_eligible
-        and opt_cfg.semantic_cache
-        and single_turn_advisory
-        and not bypass_cache
-    ):
-        sem_reply, _sim = semantic_cache.lookup(model.id, effort, latest_user_prompt)
+    if cached is None and cache_eligible and semantic_eligible and not bypass_cache:
+        sem_reply, _sim = semantic_cache.lookup(
+            model.id, effort, latest_user_prompt, namespace=semantic_namespace
+        )
         if sem_reply is not None:
             cached = sem_reply
             cache_hit_layer = "semantic"
 
+    def guard_output(text: str) -> str:
+        if not guard_cfg.output_filter:
+            return text
+        return inspect_text(
+            text,
+            direction="output",
+            redact_secrets=guard_cfg.redact_secrets,
+            redact_pii_id=guard_cfg.redact_pii_id,
+            check_injection=False,
+        ).sanitized_text
+
     if cached is not None:
+        cached_content = guard_output(cached.content)
         total_saved_hit = cached.tokens_in + cached.tokens_out + tokens_saved
         yield format_sse(
             "meta",
@@ -443,13 +465,13 @@ async def generate_sse_reply(
                     "findings": [f.to_dict() for f in guard_findings],
                 },
             )
-        yield format_sse("delta", {"content": cached.content})
+        yield format_sse("delta", {"content": cached_content})
         latency_ms = int((time.monotonic() - started) * 1000)
         cached_msg = Message(
             conversation_id=conv.id,
             user_id=user_id,
             role="assistant",
-            content=cached.content,
+            content=cached_content,
             token_count=cached.tokens_out,
             model_id=model.id,
         )
@@ -577,9 +599,7 @@ async def generate_sse_reply(
             xml_filter = XmlToolStreamFilter() if tools else None
             has_xml_calls = False
 
-            stream_candidates = (
-                attempt_models if (_round == 0 and not chunks) else [active_model]
-            )
+            stream_candidates = attempt_models if (_round == 0 and not chunks) else [active_model]
             stream_failed_msg: str | None = None
             for cand_idx, cand_model in enumerate(stream_candidates):
                 stream_failed_msg = None
@@ -611,13 +631,15 @@ async def generate_sse_reply(
                 ):
                     if isinstance(ev, ReasoningDeltaEvent):
                         round_reasoning.append(ev.content)
-                        yield format_sse("reasoning", {"content": ev.content})
+                        if not guard_cfg.output_filter:
+                            yield format_sse("reasoning", {"content": ev.content})
                     elif isinstance(ev, DeltaEvent):
                         safe_out = xml_filter.feed(ev.content) if xml_filter else ev.content
                         if safe_out:
                             round_deltas.append(safe_out)
                             chunks.append(safe_out)
-                            yield format_sse("delta", {"content": safe_out})
+                            if not guard_cfg.output_filter:
+                                yield format_sse("delta", {"content": safe_out})
                     elif isinstance(ev, ToolCallDeltaEvent):
                         entry = pending_calls.setdefault(
                             ev.index, {"id": ev.call_id or "", "name": "", "args": ""}
@@ -633,7 +655,9 @@ async def generate_sse_reply(
                                 "index": ev.index,
                                 "id": entry["id"] or None,
                                 "name": entry["name"] or None,
-                                "arguments_delta": ev.arguments_delta,
+                                "arguments_delta": ""
+                                if guard_cfg.output_filter
+                                else ev.arguments_delta,
                             },
                         )
                     elif isinstance(ev, ErrorEvent):
@@ -663,7 +687,8 @@ async def generate_sse_reply(
                         )
                         round_deltas.append(fallback_note)
                         chunks.append(fallback_note)
-                        yield format_sse("delta", {"content": fallback_note})
+                        if not guard_cfg.output_filter:
+                            yield format_sse("delta", {"content": fallback_note})
                         break
                     stream_failed_msg = (
                         f"Model '{active_model.display_name}' tidak mengembalikan jawaban "
@@ -680,7 +705,7 @@ async def generate_sse_reply(
                     break
             if stream_failed_msg is not None:
                 had_error = True
-                yield format_sse("error", {"message": stream_failed_msg})
+                yield format_sse("error", {"message": guard_output(stream_failed_msg)})
                 return
 
             if xml_filter is not None:
@@ -688,7 +713,8 @@ async def generate_sse_reply(
                 if safe_tail:
                     round_deltas.append(safe_tail)
                     chunks.append(safe_tail)
-                    yield format_sse("delta", {"content": safe_tail})
+                    if not guard_cfg.output_filter:
+                        yield format_sse("delta", {"content": safe_tail})
                 if suppressed_xml:
                     parsed_calls, clean_text = parse_text_tool_calls(
                         suppressed_xml, valid_names=valid_tool_names
@@ -707,22 +733,25 @@ async def generate_sse_reply(
                                     "index": idx,
                                     "id": f"xml_call_{idx}",
                                     "name": pc.name,
-                                    "arguments_delta": pc.arguments_json,
+                                    "arguments_delta": guard_output(pc.arguments_json),
                                 },
                             )
                         if clean_text:
                             chunks.append(clean_text)
-                            yield format_sse("delta", {"content": clean_text})
+                            if not guard_cfg.output_filter:
+                                yield format_sse("delta", {"content": clean_text})
                     else:
                         round_deltas.append(suppressed_xml)
                         chunks.append(suppressed_xml)
-                        yield format_sse("delta", {"content": suppressed_xml})
+                        if not guard_cfg.output_filter:
+                            yield format_sse("delta", {"content": suppressed_xml})
 
             if not pending_calls or (round_deltas and not has_xml_calls):
                 break
             if chunks:
                 chunks.append("\n\n")
-                yield format_sse("delta", {"content": "\n\n"})
+                if not guard_cfg.output_filter:
+                    yield format_sse("delta", {"content": "\n\n"})
             for idx in sorted(pending_calls):
                 used_tools = True
                 last_round_called_tools = True
@@ -780,13 +809,15 @@ async def generate_sse_reply(
                 reasoning_effort=effort,
             ):
                 if isinstance(ev, ReasoningDeltaEvent):
-                    yield format_sse("reasoning", {"content": ev.content})
+                    if not guard_cfg.output_filter:
+                        yield format_sse("reasoning", {"content": ev.content})
                 elif isinstance(ev, DeltaEvent):
                     chunks.append(ev.content)
-                    yield format_sse("delta", {"content": ev.content})
+                    if not guard_cfg.output_filter:
+                        yield format_sse("delta", {"content": ev.content})
                 elif isinstance(ev, ErrorEvent):
                     had_error = True
-                    yield format_sse("error", {"message": ev.message})
+                    yield format_sse("error", {"message": guard_output(ev.message)})
                     return
                 elif isinstance(ev, DoneEvent):
                     if ev.prompt_tokens is not None:
@@ -795,6 +826,8 @@ async def generate_sse_reply(
                         completion_tokens = ev.completion_tokens
                     if ev.cached_tokens is not None and ev.cached_tokens > 0:
                         cached_tokens_final = ev.cached_tokens
+        if guard_cfg.output_filter and chunks:
+            yield format_sse("delta", {"content": guard_output("".join(chunks))})
         finished_ok = True
     finally:
         ticket.release()
@@ -839,9 +872,7 @@ async def generate_sse_reply(
                     conv_vals["context_summary"] = new_context_summary
                     conv_vals["context_summary_upto_count"] = new_context_dropped
                 await session.execute(
-                    update(Conversation)
-                    .where(Conversation.id == conv_id)
-                    .values(**conv_vals)
+                    update(Conversation).where(Conversation.id == conv_id).values(**conv_vals)
                 )
                 await session.commit()
                 saved_id = msg.id
@@ -872,7 +903,13 @@ async def generate_sse_reply(
             except Exception as exc2:
                 logger.error("Fresh DB session commit failed: %s", exc2)
 
-        if finished_ok and full_text and cache_eligible and not used_tools:
+        if (
+            finished_ok
+            and full_text
+            and cache_eligible
+            and not used_tools
+            and active_model.id == model.id
+        ):
             response_cache.put(
                 cache_key,
                 full_text,
@@ -880,7 +917,7 @@ async def generate_sse_reply(
                 tokens_out,
                 ttl_sec=opt_cfg.cache_ttl_sec,
             )
-            if opt_cfg.semantic_cache and single_turn_advisory:
+            if semantic_eligible:
                 semantic_cache.put(
                     active_model.id,
                     effort,
@@ -889,6 +926,7 @@ async def generate_sse_reply(
                     prompt_tokens_final,
                     tokens_out,
                     ttl_sec=opt_cfg.cache_ttl_sec,
+                    namespace=semantic_namespace,
                 )
         if finished_ok:
             yield format_sse(

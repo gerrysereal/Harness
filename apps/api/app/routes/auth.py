@@ -1,3 +1,5 @@
+import secrets
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,8 +28,19 @@ async def signup(
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
-    bootstrap_email = get_settings().admin_bootstrap_email.strip().lower()
-    assigned_role = "admin" if bootstrap_email and payload.email == bootstrap_email else "user"
+    settings = get_settings()
+    bootstrap_email = settings.admin_bootstrap_email.strip().lower()
+    assigned_role = "user"
+    if bootstrap_email and payload.email == bootstrap_email:
+        if settings.app_env != "development":
+            token = settings.admin_bootstrap_token
+            if len(token) < 32 or not secrets.compare_digest(
+                token.encode(), (payload.admin_bootstrap_token or "").encode()
+            ):
+                raise HTTPException(
+                    status_code=403, detail="Admin bootstrap requires authorization"
+                )
+        assigned_role = "admin"
     user = User(
         email=payload.email,
         password_hash=hash_password(payload.password),
@@ -62,7 +75,12 @@ async def login(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account disabled")
 
     bootstrap_email = get_settings().admin_bootstrap_email.strip().lower()
-    if bootstrap_email and user.email.lower() == bootstrap_email and user.role != "admin":
+    if (
+        get_settings().app_env == "development"
+        and bootstrap_email
+        and user.email.lower() == bootstrap_email
+        and user.role != "admin"
+    ):
         user.role = "admin"
         await db.commit()
         await db.refresh(user)
@@ -90,7 +108,8 @@ async def me(
 ) -> AuthResponse:
     bootstrap_email = get_settings().admin_bootstrap_email.strip().lower()
     if (
-        bootstrap_email
+        get_settings().app_env == "development"
+        and bootstrap_email
         and auth.user.email.lower() == bootstrap_email
         and auth.user.role != "admin"
     ):

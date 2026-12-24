@@ -16,9 +16,10 @@ import math
 import re
 import time
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.chat.budget import ChatTurn, count_tokens
+from app.config import get_settings
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -75,9 +76,7 @@ def compress_text_deterministic(text: str, max_chars: int = 12_000) -> str:
     return joined[:head] + "\n[...konteks dipangkas hemat token...]\n" + joined[-tail:]
 
 
-def compress_tool_output(
-    text: str, max_chars: int = 5000, *, track_savings: bool = True
-) -> str:
+def compress_tool_output(text: str, max_chars: int = 5000, *, track_savings: bool = True) -> str:
     """Compress verbose tool output (75% head + 25% tail) while preserving evidence."""
     if not text:
         return ""
@@ -176,7 +175,7 @@ def optimize_turns(
     optimized: list[ChatTurn] = []
     saved = 0
     for t in turns:
-        if t.role == "system":
+        if t.role in ("system", "tool") or t.tool_calls:
             optimized.append(t)
             continue
         comp = compress_text_deterministic(t.content, max_chars=max_chars_per_turn)
@@ -184,7 +183,7 @@ def optimize_turns(
             before = count_tokens(t.content, model_id)
             after = count_tokens(comp, model_id)
             saved += max(0, before - after)
-        optimized.append(ChatTurn(role=t.role, content=comp))
+        optimized.append(replace(t, content=comp))
     if saved > 0:
         response_cache.record_compression_saved(saved)
     return optimized, saved
@@ -211,9 +210,16 @@ class ResponseCache:
         self.provider_cached_tokens = 0
 
     @staticmethod
-    def build_key(model_id: str, turns: list[ChatTurn], effort: str = "medium") -> str:
+    def build_key(
+        model_id: str, turns: list[ChatTurn], effort: str = "medium", *, namespace: str = ""
+    ) -> str:
         payload = json.dumps(
-            {"m": model_id, "e": effort, "t": [(t.role, t.content) for t in turns]},
+            {
+                "n": namespace,
+                "m": model_id,
+                "e": effort,
+                "t": [(t.role, t.content, t.images) for t in turns],
+            },
             separators=(",", ":"),
             ensure_ascii=False,
         )
@@ -242,7 +248,7 @@ class ResponseCache:
         tokens_out: int,
         ttl_sec: int = 600,
     ) -> None:
-        if not content or ttl_sec <= 0:
+        if not content or len(content) > 32_768 or ttl_sec <= 0:
             return
         self._store[key] = CachedReply(
             content=content,
@@ -325,12 +331,12 @@ class SemanticCache:
         self.hits = 0
 
     def lookup(
-        self, model_id: str, effort: str, prompt_text: str
+        self, model_id: str, effort: str, prompt_text: str, *, namespace: str = ""
     ) -> tuple[CachedReply | None, float]:
-        if len(prompt_text.strip()) < 12:
+        if not 12 <= len(prompt_text.strip()) <= 4096:
             return None, 0.0
         now = time.monotonic()
-        scope = f"{model_id}:{effort}"
+        scope = json.dumps([namespace, model_id, effort], separators=(",", ":"))
         q_vec, q_norm = _vectorize_text(prompt_text)
         if q_norm <= 0.0:
             return None, 0.0
@@ -354,9 +360,7 @@ class SemanticCache:
         matched = self._store[best_key]
         self._store.move_to_end(best_key)
         self.hits += 1
-        response_cache.tokens_saved_cache += (
-            matched.reply.tokens_in + matched.reply.tokens_out
-        )
+        response_cache.tokens_saved_cache += matched.reply.tokens_in + matched.reply.tokens_out
         return matched.reply, best_score
 
     def put(
@@ -368,13 +372,20 @@ class SemanticCache:
         tokens_in: int,
         tokens_out: int,
         ttl_sec: int = 600,
+        *,
+        namespace: str = "",
     ) -> None:
-        if len(prompt_text.strip()) < 12 or not content or ttl_sec <= 0:
+        if (
+            not 12 <= len(prompt_text.strip()) <= 4096
+            or not content
+            or len(content) > 32_768
+            or ttl_sec <= 0
+        ):
             return
         vec, norm = _vectorize_text(prompt_text)
         if norm <= 0.0:
             return
-        scope = f"{model_id}:{effort}"
+        scope = json.dumps([namespace, model_id, effort], separators=(",", ":"))
         key = hashlib.sha256(f"{scope}:{prompt_text.strip().lower()}".encode()).hexdigest()
         self._store[key] = _SemanticEntry(
             scope=scope,
@@ -422,9 +433,11 @@ class ToolResultCache:
         self.hits = 0
 
     @staticmethod
-    def build_key(server_id: str, tool_name: str, arguments: dict[str, object]) -> str:
+    def build_key(
+        server_id: str, tool_name: str, arguments: dict[str, object], *, namespace: str = ""
+    ) -> str:
         raw = json.dumps(
-            {"s": server_id, "t": tool_name, "a": arguments},
+            {"n": namespace, "s": server_id, "t": tool_name, "a": arguments},
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
@@ -446,9 +459,7 @@ class ToolResultCache:
     def put(self, key: str, output: str, ttl_sec: int = 300) -> None:
         if not output or ttl_sec <= 0:
             return
-        self._store[key] = _ToolCacheEntry(
-            output=output, expires_at=time.monotonic() + ttl_sec
-        )
+        self._store[key] = _ToolCacheEntry(output=output, expires_at=time.monotonic() + ttl_sec)
         self._store.move_to_end(key)
         while len(self._store) > self._max_entries:
             self._store.popitem(last=False)
@@ -457,6 +468,7 @@ class ToolResultCache:
         self._store.clear()
 
 
-response_cache = ResponseCache()
-semantic_cache = SemanticCache()
-tool_result_cache = ToolResultCache()
+_settings = get_settings()
+response_cache = ResponseCache(max_entries=max(1, _settings.response_cache_entries))
+semantic_cache = SemanticCache(max_entries=max(1, _settings.semantic_cache_entries))
+tool_result_cache = ToolResultCache(max_entries=max(1, _settings.tool_cache_entries))

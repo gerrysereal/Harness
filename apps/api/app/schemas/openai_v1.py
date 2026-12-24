@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field, field_validator
 class OpenAIMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: str = Field(default="", max_length=120_000)
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+    tool_call_id: str | None = Field(default=None, max_length=256)
 
     @field_validator("content", mode="before")
     @classmethod
@@ -32,4 +34,5 @@ class OpenAIChatRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
-    tools: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=128)
+    tool_choice: str | dict[str, Any] | None = None

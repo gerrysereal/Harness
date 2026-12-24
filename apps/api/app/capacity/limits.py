@@ -1,15 +1,52 @@
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import HTTPException, status
+from fastapi import Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import ModelConfig, UsageLog, User
+from app.security.api_keys import get_api_key_user
+from app.security.deps import AuthContext, require_csrf
 from app.security.rate_limit import SlidingWindowLimiter
 
 user_chat_limiter = SlidingWindowLimiter()
+_inflight_users: set[uuid.UUID] = set()
+
+
+@asynccontextmanager
+async def chat_capacity_slot(user_id: uuid.UUID) -> AsyncIterator[None]:
+    """Single-worker admission control, held until the streaming response completes."""
+    if user_id in _inflight_users:
+        raise HTTPException(
+            status_code=429,
+            detail="Another chat request is still running",
+            headers={"Retry-After": "1"},
+        )
+    if len(_inflight_users) >= max(1, get_settings().max_inflight_chat_requests):
+        raise HTTPException(
+            status_code=429, detail="Server chat capacity is full", headers={"Retry-After": "1"}
+        )
+    _inflight_users.add(user_id)
+    try:
+        yield
+    finally:
+        _inflight_users.discard(user_id)
+
+
+async def get_capacity_api_user(user: User = Depends(get_api_key_user)) -> AsyncIterator[User]:
+    async with chat_capacity_slot(user.id):
+        yield user
+
+
+async def get_capacity_auth(
+    auth: AuthContext = Depends(require_csrf),
+) -> AsyncIterator[AuthContext]:
+    async with chat_capacity_slot(auth.user.id):
+        yield auth
 
 
 def calculate_cost_usd(
@@ -23,9 +60,7 @@ def calculate_cost_usd(
     safe_cached = min(safe_in, max(0, cached_tokens))
     billable_uncached = max(0, safe_in - safe_cached)
     cached_rate = (
-        model.price_cached_per_1m
-        if model.price_cached_per_1m > 0
-        else model.price_input_per_1m
+        model.price_cached_per_1m if model.price_cached_per_1m > 0 else model.price_input_per_1m
     )
     cost = (
         billable_uncached * max(0.0, model.price_input_per_1m)

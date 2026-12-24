@@ -1,16 +1,18 @@
-import asyncio
-import ipaddress
 import re
-import socket
-from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import urlencode, urljoin
 
 import httpx
 
 from app.config import get_settings
 from app.files.context import wrap_untrusted_data
+from app.security.public_http import (
+    IPResolver,
+    PublicOnlyTransport,
+)
+from app.security.public_http import SSRFBlockedError as SSRFBlockedError
+from app.security.public_http import validate_public_url as validate_public_url
 
 WEB_FETCH_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -37,55 +39,6 @@ WEB_SEARCH_TOOL_SCHEMA: dict[str, Any] = {
         },
     },
 }
-
-
-class SSRFBlockedError(ValueError):
-    """Raised when a URL resolves to a disallowed scheme or non-public IP."""
-
-
-IPResolver = Callable[[str], list[str]]
-
-
-def _default_resolve(hostname: str) -> list[str]:
-    infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-    return list({str(info[4][0]) for info in infos})
-
-
-def _is_public_ip(raw_ip: str) -> bool:
-    ip = ipaddress.ip_address(raw_ip)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return not (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
-
-
-async def validate_public_url(url: str, resolver: IPResolver | None = None) -> str:
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https"):
-        raise SSRFBlockedError("Only http and https URLs are allowed")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in ("localhost", "localhost.localdomain"):
-        raise SSRFBlockedError("Disallowed host")
-
-    resolve_fn = resolver or _default_resolve
-    try:
-        ipaddress.ip_address(host)
-        ips = [host]
-    except ValueError:
-        try:
-            ips = await asyncio.to_thread(resolve_fn, host)
-        except OSError as exc:
-            raise SSRFBlockedError("Unable to resolve host") from exc
-
-    if not ips or any(not _is_public_ip(ip) for ip in ips):
-        raise SSRFBlockedError("Target IP is not publicly routable")
-    return url.strip()
 
 
 class _TextExtractor(HTMLParser):
@@ -132,7 +85,8 @@ async def ssrf_safe_get(
     async with httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=False,
-        transport=transport,
+        transport=transport or PublicOnlyTransport(resolver=resolver),
+        trust_env=False,
         headers={"User-Agent": "HarnessBot/0.1"},
     ) as client:
         for _ in range(max_redirects + 1):
@@ -162,9 +116,7 @@ async def run_web_fetch(
     transport: httpx.AsyncBaseTransport | None = None,
     resolver: IPResolver | None = None,
 ) -> str:
-    final_url, content_type, body = await ssrf_safe_get(
-        url, transport=transport, resolver=resolver
-    )
+    final_url, content_type, body = await ssrf_safe_get(url, transport=transport, resolver=resolver)
     text = html_to_text(body) if "html" in content_type.lower() else body.strip()
     return wrap_untrusted_data(f"web_fetch:{final_url}", text[:4000])
 
