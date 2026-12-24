@@ -1,0 +1,1317 @@
+diff --git a/.env.example b/.env.example
+index e49513b..0a4081d 100644
+--- a/.env.example
++++ b/.env.example
+@@ -22,6 +22,9 @@ COOKIE_SAMESITE=lax
+ UPLOAD_DIR=/var/lib/harness/uploads
+ DEFAULT_USER_RPM=20
+ MAX_INFLIGHT_CHAT_REQUESTS=16
++API_MAX_INPUT_TOKENS=16384
++API_MAX_OUTPUT_TOKENS=4096
++API_ENFORCE_ESTIMATED_QUOTA=true
+ RESPONSE_CACHE_ENTRIES=128
+ SEMANTIC_CACHE_ENTRIES=64
+ TOOL_CACHE_ENTRIES=64
+diff --git a/apps/api/alembic/versions/0013_api_usage_breakdown.py b/apps/api/alembic/versions/0013_api_usage_breakdown.py
+new file mode 100644
+index 0000000..294eff3
+--- /dev/null
++++ b/apps/api/alembic/versions/0013_api_usage_breakdown.py
+@@ -0,0 +1,32 @@
++"""Add optional API usage provenance and estimated prompt components.
++
++Revision ID: 0013_api_usage_breakdown
++Revises: 0012_wave3_eval_qa
++"""
++
++from collections.abc import Sequence
++
++import sqlalchemy as sa
++
++from alembic import op
++
++revision: str = "0013_api_usage_breakdown"
++down_revision: str | None = "0012_wave3_eval_qa"
++branch_labels: str | Sequence[str] | None = None
++depends_on: str | Sequence[str] | None = None
++
++
++def upgrade() -> None:
++    op.add_column("usage_logs", sa.Column("usage_kind", sa.String(16), nullable=True))
++    for name in ("estimated_system_tokens", "estimated_history_tokens", "estimated_tool_tokens"):
++        op.add_column("usage_logs", sa.Column(name, sa.Integer(), nullable=True))
++
++
++def downgrade() -> None:
++    for name in (
++        "estimated_tool_tokens",
++        "estimated_history_tokens",
++        "estimated_system_tokens",
++        "usage_kind",
++    ):
++        op.drop_column("usage_logs", name)
+diff --git a/apps/api/app/capacity/limits.py b/apps/api/app/capacity/limits.py
+index b5d0106..f0c8256 100644
+--- a/apps/api/app/capacity/limits.py
++++ b/apps/api/app/capacity/limits.py
+@@ -110,8 +110,14 @@ async def get_today_cost_usd(db: AsyncSession, user_id: uuid.UUID) -> float:
+     return float(total or 0.0)
+ 
+ 
+-async def enforce_user_capacity(db: AsyncSession, user: User) -> None:
+-    enforce_user_rate_limit(user)
++async def enforce_user_capacity(
++    db: AsyncSession,
++    user: User,
++    *,
++    check_rate: bool = True,
++) -> None:
++    if check_rate:
++        enforce_user_rate_limit(user)
+     used = await get_today_tokens_used(db, user.id)
+     quota = effective_daily_quota(user)
+     if used >= quota:
+@@ -143,6 +149,10 @@ async def record_usage(
+     tokens_saved: int = 0,
+     cost_usd: float = 0.0,
+     cache_layer: str = "none",
++    usage_kind: str | None = None,
++    estimated_system_tokens: int | None = None,
++    estimated_history_tokens: int | None = None,
++    estimated_tool_tokens: int | None = None,
+ ) -> UsageLog:
+     row = UsageLog(
+         user_id=user_id,
+@@ -153,6 +163,10 @@ async def record_usage(
+         tokens_out=max(0, tokens_out),
+         cached_tokens=max(0, cached_tokens),
+         tokens_saved=max(0, tokens_saved),
++        usage_kind=usage_kind,
++        estimated_system_tokens=estimated_system_tokens,
++        estimated_history_tokens=estimated_history_tokens,
++        estimated_tool_tokens=estimated_tool_tokens,
+         cost_usd=max(0.0, cost_usd),
+         cache_layer=cache_layer[:24],
+         latency_ms=max(0, latency_ms),
+diff --git a/apps/api/app/chat/provider.py b/apps/api/app/chat/provider.py
+index 07a21dd..1338cf7 100644
+--- a/apps/api/app/chat/provider.py
++++ b/apps/api/app/chat/provider.py
+@@ -43,6 +43,7 @@ class DoneEvent:
+ @dataclass(frozen=True)
+ class ErrorEvent:
+     message: str
++    upstream_rejected: bool = False
+ 
+ 
+ StreamEvent = DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
+@@ -93,6 +94,10 @@ def _serialize_message(turn: ChatTurn) -> dict[str, Any]:
+ 
+ 
+ class OpenAICompatibleProvider:
++    def __init__(self) -> None:
++        # Small per-process compatibility memo; prevents repeated 4xx probes.
++        self._no_stream_usage: set[tuple[str, str]] = set()
++
+     async def stream_chat(
+         self,
+         model: ModelConfig,
+@@ -126,10 +131,12 @@ class OpenAICompatibleProvider:
+             if tool_choice is not None:
+                 base_payload["tool_choice"] = tool_choice
+ 
+-        attempts: list[dict[str, Any]] = []
+-        if reasoning_effort in ("low", "medium", "high") and reasoning_effort != "medium":
+-            attempts.append({**base_payload, "reasoning_effort": reasoning_effort})
+-        attempts.append(base_payload)
++        upstream_key = (url, model.effective_upstream_id)
++        payload = dict(base_payload)
++        if upstream_key not in self._no_stream_usage:
++            payload["stream_options"] = {"include_usage": True}
++        if reasoning_effort in ("low", "high"):
++            payload["reasoning_effort"] = reasoning_effort
+ 
+         # Bounded read timeout prevents dead upstream proxies from hanging forever.
+         timeout = httpx.Timeout(connect=20.0, read=65.0, write=30.0, pool=20.0)
+@@ -144,7 +151,7 @@ class OpenAICompatibleProvider:
+                 trust_env=not public_only,
+                 follow_redirects=False,
+             ) as client:
+-                for idx, payload in enumerate(attempts):
++                for _attempt in range(3):
+                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                         if resp.status_code >= 400:
+                             error_buffer = bytearray()
+@@ -154,17 +161,22 @@ class OpenAICompatibleProvider:
+                                     break
+                             detail = _extract_error_detail(bytes(error_buffer))
+                             low = detail.lower()
+-                            # Auto-fallback if upstream rejects reasoning_effort field.
+-                            if (
+-                                idx == 0
+-                                and len(attempts) > 1
+-                                and resp.status_code in (400, 422)
+-                                and any(
++                            # Retry only explicit parameter rejection before any generated output.
++                            if resp.status_code in (400, 422):
++                                if "stream_options" in payload and (
++                                    "stream_options" in low or "include_usage" in low
++                                ):
++                                    payload.pop("stream_options")
++                                    if len(self._no_stream_usage) >= 128:
++                                        self._no_stream_usage.clear()
++                                    self._no_stream_usage.add(upstream_key)
++                                    continue
++                                if "reasoning_effort" in payload and any(
+                                     k in low
+                                     for k in ("reasoning_effort", "unknown", "extra", "invalid")
+-                                )
+-                            ):
+-                                continue
++                                ):
++                                    payload.pop("reasoning_effort")
++                                    continue
+                             if has_images and any(
+                                 k in low for k in ("image", "vision", "multimodal", "unsupported")
+                             ):
+@@ -178,7 +190,9 @@ class OpenAICompatibleProvider:
+                                 return
+                             suffix = f": {detail}" if detail else ""
+                             yield ErrorEvent(
+-                                message=f"Model upstream error ({resp.status_code}){suffix}"
++                                message=f"Model upstream error ({resp.status_code}){suffix}",
++                                upstream_rejected=resp.status_code
++                                in (400, 401, 403, 404, 422, 429),
+                             )
+                             return
+ 
+diff --git a/apps/api/app/config.py b/apps/api/app/config.py
+index d9182d3..4acb054 100644
+--- a/apps/api/app/config.py
++++ b/apps/api/app/config.py
+@@ -35,6 +35,9 @@ class Settings(BaseSettings):
+     max_chunk_tokens: int = 400
+     default_user_rpm: int = 20
+     max_inflight_chat_requests: int = 16
++    api_max_input_tokens: int = 16_384
++    api_max_output_tokens: int = 4096
++    api_enforce_estimated_quota: bool = True
+     response_cache_entries: int = 128
+     semantic_cache_entries: int = 64
+     tool_cache_entries: int = 64
+diff --git a/apps/api/app/models/usage.py b/apps/api/app/models/usage.py
+index 4d0f615..bbc15eb 100644
+--- a/apps/api/app/models/usage.py
++++ b/apps/api/app/models/usage.py
+@@ -25,6 +25,10 @@ class UsageLog(Base):
+     tokens_in: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+     tokens_out: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+     cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
++    usage_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
++    estimated_system_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
++    estimated_history_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
++    estimated_tool_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+     tokens_saved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+     cache_layer: Mapped[str] = mapped_column(String(24), nullable=False, default="none")
+diff --git a/apps/api/app/routes/openai_v1.py b/apps/api/app/routes/openai_v1.py
+index bb118ab..459e2b6 100644
+--- a/apps/api/app/routes/openai_v1.py
++++ b/apps/api/app/routes/openai_v1.py
+@@ -12,20 +12,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.capacity.limits import (
+     calculate_cost_usd,
++    effective_daily_quota,
+     enforce_user_capacity,
++    enforce_user_rate_limit,
+     get_capacity_api_user,
++    get_today_tokens_used,
+     record_usage,
+ )
+ from app.capacity.queue import model_queue
+-from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens, fit_context_budget
++from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens
+ from app.chat.optimizer import optimize_turns, response_cache, semantic_cache
+-from app.chat.prompt import SYSTEM_PROMPT
+ from app.chat.provider import (
+     ChatProvider,
+     DeltaEvent,
+     DoneEvent,
+     ErrorEvent,
+     OpenAICompatibleProvider,
++    ReasoningDeltaEvent,
+     ToolCallDeltaEvent,
+ )
+ from app.chat.service import get_chat_provider, resolve_model_with_route
+@@ -81,9 +84,9 @@ async def v1_list_models(
+ def _build_turns(
+     payload: OpenAIChatRequest, model: ModelConfig, *, compress: bool = True
+ ) -> tuple[list[ChatTurn], int, int]:
+-    settings = get_settings()
+-    sys_parts = [m.content for m in payload.messages if m.role == "system" and m.content]
+-    history = [
++    # API clients own the system prompt and tool protocol. Never append the web
++    # personality prompt or truncate Cline's tool history silently.
++    turns = [
+         ChatTurn(
+             role=m.role,
+             content=m.content,
+@@ -91,43 +94,27 @@ def _build_turns(
+             tool_call_id=m.tool_call_id,
+         )
+         for m in payload.messages
+-        if m.role != "system"
+     ]
+-    if not history:
+-        history = [ChatTurn(role="user", content=sys_parts[-1] if sys_parts else "")]
+-    tokens_saved = 0
+-    if compress:
+-        history, tokens_saved = optimize_turns(history, model.id)
+-    system_prompt = "\n\n".join(sys_parts) if sys_parts else None
+-    max_out = min(payload.max_tokens or model.max_output, model.max_output)
+-    if any(t.tool_calls or t.tool_call_id or t.role == "tool" for t in history):
+-        # Tool results and the calls that produced them must never be separated/truncated.
+-        messages = [ChatTurn(role="system", content=system_prompt or SYSTEM_PROMPT), *history]
+-        estimate = sum(count_turn_tokens(t, model.id) for t in messages)
+-        if payload.tools:
+-            estimate += count_tokens(json.dumps(payload.tools), model.id)
+-        if estimate + max_out + settings.context_margin_tokens > model.context_limit:
+-            raise HTTPException(status_code=400, detail="Tool conversation exceeds context limit")
+-        return messages, estimate, tokens_saved
+-    budget = (
+-        fit_context_budget(
+-            history=history,
+-            context_limit=model.context_limit,
+-            max_output=max_out,
+-            margin=settings.context_margin_tokens,
+-            system_prompt=system_prompt,
+-            model_id=model.id,
+-        )
+-        if system_prompt
+-        else fit_context_budget(
+-            history=history,
+-            context_limit=model.context_limit,
+-            max_output=max_out,
+-            margin=settings.context_margin_tokens,
+-            model_id=model.id,
+-        )
++    tool_conversation = bool(payload.tools) or any(
++        t.tool_calls or t.tool_call_id or t.role == "tool" for t in turns
+     )
+-    return budget.messages, budget.prompt_tokens, tokens_saved
++    saved = 0
++    if compress and not tool_conversation:
++        turns, saved = optimize_turns(turns, model.id)
++    return turns, sum(count_turn_tokens(t, model.id) for t in turns), saved
++
++
++def _prompt_breakdown(
++    turns: list[ChatTurn], model: ModelConfig, payload: OpenAIChatRequest
++) -> tuple[int, int, int]:
++    system = sum(count_turn_tokens(t, model.id) for t in turns if t.role == "system")
++    history = sum(count_turn_tokens(t, model.id) for t in turns if t.role != "system")
++    tools = 0
++    if payload.tools and model.supports_tools:
++        tools = count_tokens(json.dumps(payload.tools, separators=(",", ":")), model.id)
++        if payload.tool_choice is not None:
++            tools += count_tokens(json.dumps(payload.tool_choice), model.id)
++    return system, history, tools
+ 
+ 
+ @router.post("/chat/completions", response_model=None)
+@@ -138,7 +125,7 @@ async def v1_chat_completions(
+     db: AsyncSession = Depends(get_db),
+     provider: ChatProvider = Depends(get_chat_provider),
+ ) -> StreamingResponse | JSONResponse:
+-    await enforce_user_capacity(db, user)
++    enforce_user_rate_limit(user)
+     cd_rem = guard_cooldown.check_remaining(user.id)
+     if cd_rem > 0:
+         await log_guard_incident(
+@@ -165,9 +152,7 @@ async def v1_chat_completions(
+     guard_cfg = await get_guard_settings(db)
+     opt_cfg = await get_optimizer_settings(db)
+     blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
+-    raw_turns, prompt_est, tokens_saved = _build_turns(
+-        payload, model, compress=opt_cfg.compress_context
+-    )
++    raw_turns, _, tokens_saved = _build_turns(payload, model, compress=opt_cfg.compress_context)
+     turns: list[ChatTurn] = []
+     for t in raw_turns:
+         if t.role == "user":
+@@ -211,6 +196,13 @@ async def v1_chat_completions(
+             turns.append(replace(t, content=rep.sanitized_text))
+         else:
+             turns.append(t)
++    system_est, history_est, tool_est = _prompt_breakdown(turns, model, payload)
++    prompt_est = system_est + history_est + tool_est
++    settings = get_settings()
++    requested_max = min(payload.max_tokens or model.max_output, model.max_output)
++    if settings.api_max_output_tokens > 0:
++        requested_max = min(requested_max, settings.api_max_output_tokens)
++    include_usage = bool(payload.stream_options and payload.stream_options.include_usage)
+     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+     created_ts = int(time.time())
+     effective_temp = payload.temperature if payload.temperature is not None else model.temperature
+@@ -233,7 +225,7 @@ async def v1_chat_completions(
+             model.api_key_encrypted,
+             model.temperature,
+             effective_temp,
+-            min(payload.max_tokens or model.max_output, model.max_output),
++            requested_max,
+             repr(guard_cfg),
+         ],
+         separators=(",", ":"),
+@@ -321,8 +313,13 @@ async def v1_chat_completions(
+             latency_ms=1,
+             status_label="cache_hit",
+             source="api",
++            usage_kind="cache",
++            estimated_system_tokens=system_est,
++            estimated_history_tokens=history_est,
++            estimated_tool_tokens=tool_est,
+         )
+         cache_headers = {
++            "X-Harness-Estimated-Input": str(prompt_est),
+             "X-Harness-Cache": "HIT",
+             "X-Harness-Cache-Layer": cache_hit_layer,
+             "X-Harness-Tokens-Saved": str(total_saved),
+@@ -361,6 +358,18 @@ async def v1_chat_completions(
+                     ],
+                 }
+                 yield f"data: {json.dumps(final_obj)}\n\n"
++                if include_usage:
++                    usage_chunk = {
++                        **final_obj,
++                        "choices": [],
++                        "usage": {
++                            "prompt_tokens": 0,
++                            "completion_tokens": 0,
++                            "total_tokens": 0,
++                            "prompt_tokens_details": {"cached_tokens": 0},
++                        },
++                    }
++                    yield f"data: {json.dumps(usage_chunk)}\n\n"
+                 yield "data: [DONE]\n\n"
+ 
+             return StreamingResponse(
+@@ -390,7 +399,39 @@ async def v1_chat_completions(
+             headers=cache_headers,
+         )
+ 
++    # Cache hits incur no provider tokens. Enforce limits before any upstream call.
++    await enforce_user_capacity(db, user, check_rate=False)
++    context_available = model.context_limit - settings.context_margin_tokens - prompt_est
++    if settings.api_max_input_tokens > 0 and prompt_est > settings.api_max_input_tokens:
++        raise HTTPException(
++            status_code=400,
++            detail=(
++                f"Estimated input {prompt_est} exceeds API limit {settings.api_max_input_tokens}; "
++                "compact the task context or adjust the configured API limit."
++            ),
++        )
++    if context_available < 1:
++        raise HTTPException(status_code=400, detail="Estimated prompt exceeds model context limit")
++    max_output = min(requested_max, context_available)
++    if settings.api_enforce_estimated_quota:
++        remaining = effective_daily_quota(user) - await get_today_tokens_used(db, user.id)
++        if remaining <= prompt_est:
++            raise HTTPException(
++                status_code=429,
++                detail=(
++                    f"Daily token quota: {remaining} remaining; estimated input {prompt_est}. "
++                    "Compact context or wait for quota reset."
++                ),
++            )
++        max_output = min(max_output, remaining - prompt_est)
++    # Do not cache incomplete or lower-budget answers under the full-generation cache key.
++    cache_eligible = cache_eligible and max_output == requested_max
+     miss_headers = {
++        "X-Harness-Estimated-Input": str(prompt_est),
++        "X-Harness-Estimated-System": str(system_est),
++        "X-Harness-Estimated-History": str(history_est),
++        "X-Harness-Estimated-Tools": str(tool_est),
++        "X-Harness-Max-Output": str(max_output),
+         "X-Harness-Cache": "MISS",
+         "X-Harness-Tokens-Saved": str(tokens_saved),
+         "X-Harness-Model": model.id,
+@@ -404,6 +445,8 @@ async def v1_chat_completions(
+             started = time.monotonic()
+             chunks: list[str] = []
+             tokens_in = prompt_est
++            input_reported = False
++            reason_est = 0
+             tokens_out_reported: int | None = None
+             cached_tokens = 0
+             status_label = "cancelled"
+@@ -418,9 +461,7 @@ async def v1_chat_completions(
+                         model=model,
+                         messages=turns,
+                         tools=payload.tools,
+-                        max_tokens_override=min(
+-                            payload.max_tokens or model.max_output, model.max_output
+-                        ),
++                        max_tokens_override=max_output,
+                         reasoning_effort=payload.reasoning_effort,
+                         temperature_override=payload.temperature,
+                         tool_choice=payload.tool_choice,
+@@ -447,10 +488,23 @@ async def v1_chat_completions(
+                             ],
+                         }
+                         yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
++                    elif isinstance(ev, ReasoningDeltaEvent):
++                        reason_est += count_tokens(ev.content, model.id)
+                     elif isinstance(ev, ToolCallDeltaEvent):
+                         merge_call(calls, ev)
+                     elif isinstance(ev, ErrorEvent):
+-                        status_label = "error"
++                        status_label = (
++                            "rejected"
++                            if ev.upstream_rejected
++                            and not (
++                                chunks
++                                or calls
++                                or reason_est
++                                or input_reported
++                                or tokens_out_reported
++                            )
++                            else "error"
++                        )
+                         error_obj = {"error": {"message": guard_output(ev.message)}}
+                         yield f"data: {json.dumps(error_obj)}\n\n"
+                         return
+@@ -459,6 +513,7 @@ async def v1_chat_completions(
+                             finish_reason = ev.finish_reason
+                         if ev.prompt_tokens is not None:
+                             tokens_in = ev.prompt_tokens
++                            input_reported = True
+                         if ev.completion_tokens is not None:
+                             tokens_out_reported = ev.completion_tokens
+                         if ev.cached_tokens is not None and ev.cached_tokens > 0:
+@@ -519,6 +574,27 @@ async def v1_chat_completions(
+                     ],
+                 }
+                 yield f"data: {json.dumps(final_obj)}\n\n"
++                if include_usage:
++                    out_count = (
++                        tokens_out_reported
++                        if tokens_out_reported is not None
++                        else (
++                            count_tokens("".join(chunks), model.id)
++                            + reason_est
++                            + (count_tokens(json.dumps(calls), model.id) if calls else 0)
++                        )
++                    )
++                    usage_chunk = {
++                        **final_obj,
++                        "choices": [],
++                        "usage": {
++                            "prompt_tokens": tokens_in,
++                            "completion_tokens": out_count,
++                            "total_tokens": tokens_in + out_count,
++                            "prompt_tokens_details": {"cached_tokens": cached_tokens},
++                        },
++                    }
++                    yield f"data: {json.dumps(usage_chunk)}\n\n"
+                 yield "data: [DONE]\n\n"
+             finally:
+                 ticket.release()
+@@ -528,6 +604,8 @@ async def v1_chat_completions(
+                         tokens_out_reported
+                         if tokens_out_reported is not None
+                         else count_tokens("".join(chunks), model.id)
++                        + reason_est
++                        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
+                     )
+                     if (
+                         status_label == "ok"
+@@ -554,6 +632,9 @@ async def v1_chat_completions(
+                                 ttl_sec=opt_cfg.cache_ttl_sec,
+                                 namespace=semantic_namespace,
+                             )
++                    if status_label == "rejected":
++                        tokens_in = 0
++                        t_out = 0
+                     if cached_tokens > 0:
+                         response_cache.record_provider_cached(cached_tokens)
+                     await record_usage(
+@@ -569,6 +650,18 @@ async def v1_chat_completions(
+                         latency_ms=int((time.monotonic() - started) * 1000),
+                         status_label=status_label,
+                         source="api",
++                        usage_kind=(
++                            "rejected"
++                            if status_label == "rejected"
++                            else "reported"
++                            if input_reported and tokens_out_reported is not None
++                            else "mixed"
++                            if input_reported or tokens_out_reported is not None
++                            else "estimated"
++                        ),
++                        estimated_system_tokens=system_est,
++                        estimated_history_tokens=history_est,
++                        estimated_tool_tokens=tool_est,
+                     )
+ 
+         wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
+@@ -582,6 +675,8 @@ async def v1_chat_completions(
+     started = time.monotonic()
+     chunks: list[str] = []
+     tokens_in = prompt_est
++    input_reported = False
++    reason_est = 0
+     tokens_out_reported: int | None = None
+     cached_tokens = 0
+     calls: dict[int, dict[str, str]] = {}
+@@ -596,7 +691,7 @@ async def v1_chat_completions(
+                 model=model,
+                 messages=turns,
+                 tools=payload.tools,
+-                max_tokens_override=min(payload.max_tokens or model.max_output, model.max_output),
++                max_tokens_override=max_output,
+                 reasoning_effort=payload.reasoning_effort,
+                 temperature_override=payload.temperature,
+                 tool_choice=payload.tool_choice,
+@@ -607,10 +702,17 @@ async def v1_chat_completions(
+         async for ev in stream_iter:
+             if isinstance(ev, DeltaEvent):
+                 chunks.append(ev.content)
++            elif isinstance(ev, ReasoningDeltaEvent):
++                reason_est += count_tokens(ev.content, model.id)
+             elif isinstance(ev, ToolCallDeltaEvent):
+                 merge_call(calls, ev)
+             elif isinstance(ev, ErrorEvent):
+-                status_label = "error"
++                status_label = (
++                    "rejected"
++                    if ev.upstream_rejected
++                    and not (chunks or calls or reason_est or input_reported or tokens_out_reported)
++                    else "error"
++                )
+                 raise HTTPException(
+                     status_code=status.HTTP_502_BAD_GATEWAY, detail=guard_output(ev.message)
+                 )
+@@ -619,6 +721,7 @@ async def v1_chat_completions(
+                     finish_reason = ev.finish_reason
+                 if ev.prompt_tokens is not None:
+                     tokens_in = ev.prompt_tokens
++                    input_reported = True
+                 if ev.completion_tokens is not None:
+                     tokens_out_reported = ev.completion_tokens
+                 if ev.cached_tokens is not None and ev.cached_tokens > 0:
+@@ -637,7 +740,12 @@ async def v1_chat_completions(
+                 tokens_out_reported
+                 if tokens_out_reported is not None
+                 else count_tokens(full_text, model.id)
++                + reason_est
++                + (count_tokens(json.dumps(calls), model.id) if calls else 0)
+             )
++            if status_label == "rejected":
++                tokens_in = 0
++                t_out = 0
+             if cached_tokens > 0:
+                 response_cache.record_provider_cached(cached_tokens)
+             await record_usage(
+@@ -653,12 +761,28 @@ async def v1_chat_completions(
+                 latency_ms=int((time.monotonic() - started) * 1000),
+                 status_label=status_label,
+                 source="api",
++                usage_kind=(
++                    "rejected"
++                    if status_label == "rejected"
++                    else "reported"
++                    if input_reported and tokens_out_reported is not None
++                    else "mixed"
++                    if input_reported or tokens_out_reported is not None
++                    else "estimated"
++                ),
++                estimated_system_tokens=system_est,
++                estimated_history_tokens=history_est,
++                estimated_tool_tokens=tool_est,
+             )
+ 
+     content = "".join(chunks)
+     content = guard_output(content)
+     final_out = (
+-        tokens_out_reported if tokens_out_reported is not None else count_tokens(content, model.id)
++        tokens_out_reported
++        if tokens_out_reported is not None
++        else count_tokens("".join(chunks), model.id)
++        + reason_est
++        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
+     )
+     if content and cache_eligible and not calls and finish_reason == "stop":
+         response_cache.put(cache_key, content, tokens_in, final_out, ttl_sec=opt_cfg.cache_ttl_sec)
+@@ -694,6 +818,7 @@ async def v1_chat_completions(
+                 "prompt_tokens": tokens_in,
+                 "completion_tokens": final_out,
+                 "total_tokens": tokens_in + final_out,
++                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+             },
+         },
+         headers=miss_headers,
+diff --git a/apps/api/app/routes/usage.py b/apps/api/app/routes/usage.py
+index 7ed729c..e45f3be 100644
+--- a/apps/api/app/routes/usage.py
++++ b/apps/api/app/routes/usage.py
+@@ -1,3 +1,5 @@
++from datetime import UTC, datetime
++
+ from fastapi import APIRouter, Depends
+ from sqlalchemy import func, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+@@ -10,7 +12,7 @@ from app.capacity.limits import (
+ )
+ from app.db import get_db
+ from app.models import UsageLog
+-from app.schemas.usage import ModelUsageSummary, UsageLogOut, UserUsageSummary
++from app.schemas.usage import ModelUsageSummary, SourceUsageSummary, UsageLogOut, UserUsageSummary
+ from app.security.deps import AuthContext, get_current_auth
+ 
+ router = APIRouter(prefix="/usage", tags=["usage"])
+@@ -56,6 +58,55 @@ async def get_my_usage(
+         )
+         for row in grouped
+     ]
++    now = datetime.now(UTC)
++    day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
++    today_rows = (
++        await db.execute(
++            select(
++                UsageLog.source,
++                UsageLog.model_id,
++                UsageLog.usage_kind,
++                func.count(UsageLog.id),
++                func.coalesce(func.sum(UsageLog.tokens_in), 0),
++                func.coalesce(func.sum(UsageLog.tokens_out), 0),
++                func.coalesce(func.sum(UsageLog.cached_tokens), 0),
++                func.coalesce(func.sum(UsageLog.tokens_saved), 0),
++                func.coalesce(func.sum(UsageLog.cost_usd), 0.0),
++                func.coalesce(func.sum(UsageLog.latency_ms), 0),
++            )
++            .where(UsageLog.user_id == uid, UsageLog.created_at >= day_start)
++            .group_by(UsageLog.source, UsageLog.model_id, UsageLog.usage_kind)
++        )
++    ).all()
++    by_source: dict[str, SourceUsageSummary] = {}
++    day_models: dict[str, ModelUsageSummary] = {}
++    model_latency: dict[str, int] = {}
++    kind_tokens: dict[str, int] = {}
++    for source, model_id, kind, count, tin, tout, cached, saved, cost, latency in today_rows:
++        label = kind or "unknown"
++        kind_tokens[label] = kind_tokens.get(label, 0) + int(tin) + int(tout)
++        src = by_source.setdefault(
++            source, SourceUsageSummary(source=source, requests=0, tokens_in=0, tokens_out=0)
++        )
++        src.requests += int(count)
++        src.tokens_in += int(tin)
++        src.tokens_out += int(tout)
++        src.cached_tokens += int(cached)
++        mdl = day_models.setdefault(
++            model_id,
++            ModelUsageSummary(
++                model_id=model_id, requests=0, tokens_in=0, tokens_out=0, avg_latency_ms=0
++            ),
++        )
++        mdl.requests += int(count)
++        mdl.tokens_in += int(tin)
++        mdl.tokens_out += int(tout)
++        mdl.cached_tokens += int(cached)
++        mdl.tokens_saved += int(saved)
++        mdl.cost_usd += float(cost)
++        model_latency[model_id] = model_latency.get(model_id, 0) + int(latency)
++    for model_id, mdl in day_models.items():
++        mdl.avg_latency_ms = round(model_latency[model_id] / max(mdl.requests, 1))
+     recent_rows = (
+         await db.scalars(
+             select(UsageLog)
+@@ -79,4 +130,7 @@ async def get_my_usage(
+         total_cost_usd=round(sum(m.cost_usd for m in by_model), 6),
+         by_model=by_model,
+         recent=[UsageLogOut.model_validate(r) for r in recent_rows],
++        today_by_source=sorted(by_source.values(), key=lambda x: x.source),
++        today_by_model=sorted(day_models.values(), key=lambda x: x.model_id),
++        today_usage_kind_tokens=kind_tokens,
+     )
+diff --git a/apps/api/app/schemas/openai_v1.py b/apps/api/app/schemas/openai_v1.py
+index 9811fd9..9a8599e 100644
+--- a/apps/api/app/schemas/openai_v1.py
++++ b/apps/api/app/schemas/openai_v1.py
+@@ -27,10 +27,15 @@ class OpenAIMessage(BaseModel):
+         return str(value)
+ 
+ 
++class StreamOptions(BaseModel):
++    include_usage: bool = False
++
++
+ class OpenAIChatRequest(BaseModel):
+     model: str = Field(min_length=1, max_length=120)
+     messages: list[OpenAIMessage] = Field(min_length=1, max_length=200)
+     stream: bool = False
++    stream_options: StreamOptions | None = None
+     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
+     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+     reasoning_effort: Literal["low", "medium", "high"] | None = None
+diff --git a/apps/api/app/schemas/usage.py b/apps/api/app/schemas/usage.py
+index 2534570..39ccb3f 100644
+--- a/apps/api/app/schemas/usage.py
++++ b/apps/api/app/schemas/usage.py
+@@ -1,7 +1,7 @@
+ import uuid
+ from datetime import datetime
+ 
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, Field
+ 
+ 
+ class UsageLogOut(BaseModel):
+@@ -14,6 +14,10 @@ class UsageLogOut(BaseModel):
+     tokens_out: int
+     cached_tokens: int = 0
+     tokens_saved: int = 0
++    usage_kind: str | None = None
++    estimated_system_tokens: int | None = None
++    estimated_history_tokens: int | None = None
++    estimated_tool_tokens: int | None = None
+     cost_usd: float = 0.0
+     cache_layer: str = "none"
+     latency_ms: int
+@@ -21,6 +25,14 @@ class UsageLogOut(BaseModel):
+     created_at: datetime
+ 
+ 
++class SourceUsageSummary(BaseModel):
++    source: str
++    requests: int
++    tokens_in: int
++    tokens_out: int
++    cached_tokens: int = 0
++
++
+ class ModelUsageSummary(BaseModel):
+     model_id: str
+     requests: int
+@@ -46,3 +58,6 @@ class UserUsageSummary(BaseModel):
+     total_cost_usd: float = 0.0
+     by_model: list[ModelUsageSummary]
+     recent: list[UsageLogOut]
++    today_by_source: list[SourceUsageSummary] = Field(default_factory=list)
++    today_by_model: list[ModelUsageSummary] = Field(default_factory=list)
++    today_usage_kind_tokens: dict[str, int] = Field(default_factory=dict)
+diff --git a/apps/api/tests/test_admin_and_api.py b/apps/api/tests/test_admin_and_api.py
+index 7800a63..d4cb58d 100644
+--- a/apps/api/tests/test_admin_and_api.py
++++ b/apps/api/tests/test_admin_and_api.py
+@@ -39,6 +39,7 @@ async def test_admin_rbac_models_keys_and_openai_v1(
+     user_chat_limiter.reset()
+     model_queue.reset()
+     monkeypatch.setenv("ADMIN_BOOTSTRAP_EMAIL", "admin@example.com")
++    monkeypatch.setenv("API_ENFORCE_ESTIMATED_QUOTA", "false")
+     get_settings.cache_clear()
+ 
+     test_app = create_app()
+diff --git a/apps/api/tests/test_security_regression.py b/apps/api/tests/test_security_regression.py
+index cfa7d14..79bc629 100644
+--- a/apps/api/tests/test_security_regression.py
++++ b/apps/api/tests/test_security_regression.py
+@@ -350,3 +350,260 @@ async def test_parallel_api_admission_until_stream_finishes(
+         assert completed.status_code == 200
+         third = await client.post("/v1/chat/completions", json=payload, headers=headers)
+         assert third.status_code == 200
++
++
++async def test_api_preflight_blocks_large_prompt_without_upstream(
++    protected_app: tuple[Any, FixtureProvider],
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    app, spy = protected_app
++    monkeypatch.setenv("API_MAX_INPUT_TOKENS", "120")
++    get_settings.cache_clear()
++    try:
++        async with httpx.AsyncClient(
++            transport=httpx.ASGITransport(app=app), base_url="http://test"
++        ) as client:
++            headers = await account(client, "fixture")
++            res = await client.post(
++                "/v1/chat/completions",
++                headers=headers,
++                json={
++                    "model": "fixture",
++                    "messages": [
++                        {"role": "system", "content": "x" * 500},
++                        {"role": "user", "content": "hi"},
++                    ],
++                    "tools": [{"type": "function", "function": {"name": "calculator"}}],
++                },
++            )
++            assert res.status_code == 400
++            assert "Estimated input" in res.text
++            assert len(spy.calls) == 0
++    finally:
++        get_settings.cache_clear()
++
++
++async def test_api_usage_metadata_and_quota_cache_hit(
++    protected_app: tuple[Any, FixtureProvider],
++    db_session_factory: async_sessionmaker[AsyncSession],
++) -> None:
++    from sqlalchemy import select
++
++    from app.models import UsageLog, User
++
++    app, spy = protected_app
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as client:
++        headers = await account(client, "fixture")
++        payload = {
++            "model": "fixture",
++            "messages": [
++                {"role": "system", "content": "fixture alpha"},
++                {"role": "user", "content": "produce fixture response"},
++            ],
++            "stream": True,
++            "stream_options": {"include_usage": True},
++        }
++        first = await client.post("/v1/chat/completions", headers=headers, json=payload)
++        assert first.status_code == 200
++        assert int(first.headers["X-Harness-Estimated-System"]) > 0
++        events = [
++            json.loads(line[6:]) for line in first.text.splitlines() if line.startswith("data: {")
++        ]
++        assert events[-1]["choices"] == []
++        assert events[-1]["usage"]["total_tokens"] == 16
++        async with db_session_factory() as db:
++            row = (await db.scalars(select(UsageLog))).one()
++            assert row.usage_kind == "reported"
++            assert row.estimated_system_tokens and row.estimated_history_tokens
++            user = (await db.scalars(select(User))).one()
++            user.daily_token_quota = 16
++            await db.commit()
++        hit = await client.post("/v1/chat/completions", headers=headers, json=payload)
++        assert hit.status_code == 200 and hit.headers["X-Harness-Cache"] == "HIT"
++        miss = await client.post(
++            "/v1/chat/completions",
++            headers=headers,
++            json={**payload, "messages": [{"role": "user", "content": "a totally different task"}]},
++        )
++        assert miss.status_code == 429
++        assert len(spy.calls) == 1
++
++
++async def test_rejected_provider_request_does_not_fabricate_token_usage(
++    protected_app: tuple[Any, FixtureProvider],
++    db_session_factory: async_sessionmaker[AsyncSession],
++) -> None:
++    from sqlalchemy import select
++
++    from app.chat.provider import ErrorEvent
++    from app.models import UsageLog
++
++    app, _ = protected_app
++
++    class Rejector:
++        async def stream_chat(
++            self,
++            model: ModelConfig,
++            messages: list[ChatTurn],
++            tools: list[dict[str, Any]] | None = None,
++        ) -> AsyncIterator[StreamEvent]:
++            yield ErrorEvent("fixture rejected", upstream_rejected=True)
++
++    app.dependency_overrides[get_chat_provider] = lambda: Rejector()
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as client:
++        headers = await account(client, "fixture")
++        result = await client.post(
++            "/v1/chat/completions",
++            headers=headers,
++            json={
++                "model": "fixture",
++                "messages": [{"role": "user", "content": "fixture query"}],
++            },
++        )
++        assert result.status_code == 502
++        async with db_session_factory() as db:
++            row = (await db.scalars(select(UsageLog))).one()
++            assert row.usage_kind == "rejected" and row.tokens_in == row.tokens_out == 0
++            assert row.estimated_history_tokens and row.estimated_history_tokens > 0
++
++
++async def test_usage_dashboard_separates_today_and_lifetime(
++    protected_app: tuple[Any, FixtureProvider],
++    db_session_factory: async_sessionmaker[AsyncSession],
++) -> None:
++    from datetime import UTC, datetime, timedelta
++
++    from sqlalchemy import select
++
++    from app.models import UsageLog, User
++
++    app, _ = protected_app
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as client:
++        await account(client, "fixture")
++        async with db_session_factory() as db:
++            user = (await db.scalars(select(User))).one()
++            db.add_all(
++                [
++                    UsageLog(
++                        user_id=user.id,
++                        model_id="fixture",
++                        source="web",
++                        tokens_in=100,
++                        tokens_out=10,
++                        created_at=datetime.now(UTC) - timedelta(days=2),
++                    ),
++                    UsageLog(
++                        user_id=user.id,
++                        model_id="fixture",
++                        source="api",
++                        tokens_in=20,
++                        tokens_out=5,
++                    ),
++                ]
++            )
++            await db.commit()
++        res = await client.get("/usage/me")
++        assert res.status_code == 200
++        data = res.json()
++        assert data["today_tokens_used"] == 25
++        assert data["today_by_source"][0]["source"] == "api"
++        assert data["today_by_model"][0]["tokens_in"] == 20
++        assert data["by_model"][0]["tokens_in"] == 120
++
++
++async def test_preflight_caps_max_output_to_remaining_quota(
++    protected_app: tuple[Any, FixtureProvider],
++    db_session_factory: async_sessionmaker[AsyncSession],
++) -> None:
++    from sqlalchemy import select
++
++    from app.chat.provider import OpenAICompatibleProvider
++    from app.models import User
++
++    app, _ = protected_app
++    limits: list[int] = []
++
++    class CaptureProvider(OpenAICompatibleProvider):
++        async def stream_chat(
++            self,
++            model: ModelConfig,
++            messages: list[ChatTurn],
++            tools: list[dict[str, Any]] | None = None,
++            **kwargs: Any,
++        ) -> AsyncIterator[StreamEvent]:
++            limits.append(kwargs["max_tokens_override"])
++            yield DeltaEvent("fixture completion")
++            yield DoneEvent(prompt_tokens=12, completion_tokens=4)
++
++    app.dependency_overrides[get_chat_provider] = lambda: CaptureProvider()
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as client:
++        headers = await account(client, "fixture")
++        async with db_session_factory() as db:
++            user = (await db.scalars(select(User))).one()
++            user.daily_token_quota = 100
++            await db.commit()
++        result = await client.post(
++            "/v1/chat/completions",
++            headers=headers,
++            json={
++                "model": "fixture",
++                "max_tokens": 512,
++                "messages": [{"role": "user", "content": "fixture query"}],
++            },
++        )
++        assert result.status_code == 200
++        assert limits == [100 - int(result.headers["X-Harness-Estimated-Input"])]
++        assert int(result.headers["X-Harness-Max-Output"]) == limits[0]
++
++
++async def test_provider_usage_option_fallback_does_not_repeat_probe(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from app.chat.provider import OpenAICompatibleProvider
++
++    sent: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        body = json.loads(request.content)
++        sent.append(body)
++        if "stream_options" in body:
++            return httpx.Response(400, json={"error": {"message": "unsupported stream_options"}})
++        return httpx.Response(
++            200,
++            headers={"content-type": "text/event-stream"},
++            text=(
++                'data: {"choices":[{"delta":{"content":"fixture"},"finish_reason":"stop"}]}\n\n'
++                'data: {"usage":{"prompt_tokens":21,"completion_tokens":3}}\n\n'
++                "data: [DONE]\n\n"
++            ),
++        )
++
++    original = httpx.AsyncClient
++    monkeypatch.setattr(
++        httpx,
++        "AsyncClient",
++        lambda **kw: original(transport=httpx.MockTransport(handler), trust_env=False),
++    )
++    provider = OpenAICompatibleProvider()
++    model = ModelConfig(
++        id="fixture",
++        display_name="fixture",
++        base_url="https://mock.example/v1",
++        api_key_encrypted="",
++        max_output=512,
++        temperature=0.3,
++    )
++    for _ in range(2):
++        events = [ev async for ev in provider.stream_chat(model, [ChatTurn("user", "fixture")])]
++        assert any(isinstance(ev, DoneEvent) and ev.prompt_tokens == 21 for ev in events)
++    assert len(sent) == 3
++    assert "stream_options" in sent[0]
++    assert "stream_options" not in sent[1] and "stream_options" not in sent[2]
+diff --git a/apps/web/src/components/AdminView.tsx b/apps/web/src/components/AdminView.tsx
+index ace94cb..cd4481d 100644
+--- a/apps/web/src/components/AdminView.tsx
++++ b/apps/web/src/components/AdminView.tsx
+@@ -301,6 +301,20 @@ export function AdminView() {
+     await loadAll();
+   }
+ 
++  async function onPatchUserTokenLimit(u: AdminUser, val: number) {
++    if (!Number.isInteger(val) || val < 1 || val > 50_000_000 || val === u.daily_token_quota) return;
++    try {
++      await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
++        method: "PATCH",
++        csrfToken: csrf,
++        body: JSON.stringify({ daily_token_quota: val }),
++      });
++      await loadAll();
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Gagal memperbarui kuota token");
++    }
++  }
++
+   async function onPatchUserCostLimit(u: AdminUser, val: number) {
+     if (Number.isNaN(val) || val < 0 || val === (u.daily_cost_limit_usd ?? 0)) return;
+     await apiFetch<AdminUser>(`/admin/users/${u.id}`, {
+@@ -713,6 +727,16 @@ export function AdminView() {
+                   className="mt-1.5 inline-flex items-center gap-1.5 text-[11px]"
+                   style={{ color: "var(--ink-muted)" }}
+                 >
++                  <span>Limit token harian</span>
++                  <input
++                    type="number" step="1000" min="1" max="50000000"
++                    defaultValue={u.daily_token_quota}
++                    onBlur={(e) => void onPatchUserTokenLimit(u, Number(e.target.value))}
++                    className="w-24 rounded border px-1.5 py-0.5 font-mono"
++                    style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--ink)" }}
++                  />
++                </label>
++                <label className="mt-1.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                   <span>Limit biaya harian ($, 0 = tanpa batas)</span>
+                   <input
+                     type="number"
+diff --git a/apps/web/src/components/UsageView.tsx b/apps/web/src/components/UsageView.tsx
+index ba4d2a3..2c3e459 100644
+--- a/apps/web/src/components/UsageView.tsx
++++ b/apps/web/src/components/UsageView.tsx
+@@ -62,6 +62,8 @@ export function UsageView() {
+   }
+ 
+   const pct = quotaPercent(data.today_tokens_used, data.daily_token_quota);
++  const models = data.today_by_model ?? data.by_model;
++  const hasToday = data.today_by_model !== undefined;
+ 
+   return (
+     <main className="mx-auto max-w-3xl space-y-6 px-5 py-8">
+@@ -86,26 +88,43 @@ export function UsageView() {
+           <div className="h-full" style={{ width: `${pct}%`, background: "var(--accent)" }} />
+         </div>
+         <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+-          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total: {data.total_requests} req
++          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total historis: {data.total_requests} req · Reset 00:00 UTC
+           {(data.daily_cost_limit_usd ?? 0) > 0 && (
+             <>
+               {" "}· Budget hari ini: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
+             </>
+           )}
+         </p>
++        {data.today_by_source && data.today_by_source.length > 0 && (
++          <div className="mt-3 grid gap-2 sm:grid-cols-2 text-xs">
++            {data.today_by_source.map((source) => (
++              <div key={source.source} className="rounded-lg border px-3 py-2">
++                <span className="font-medium">{source.source.toUpperCase()} · hari ini</span>
++                <p className="mt-1 font-mono">{(source.tokens_in + source.tokens_out).toLocaleString()} tok · {source.requests} req</p>
++                <p style={{ color: "var(--ink-muted)" }}>{source.tokens_in.toLocaleString()} in / {source.tokens_out.toLocaleString()} out · {source.cached_tokens.toLocaleString()} cached</p>
++              </div>
++            ))}
++          </div>
++        )}
++        {data.today_usage_kind_tokens && (
++          <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
++            Provenance hari ini: {Object.entries(data.today_usage_kind_tokens).map(([kind, tokens]) =>
++              `${kind}: ${tokens.toLocaleString()} tok`).join(" · ")}
++          </p>
++        )}
+         <div className="mt-3 grid gap-2 sm:grid-cols-3 text-xs">
+           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+             <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Estimasi Biaya Total</span>
+             <p className="mt-0.5 font-mono font-semibold">{formatUsd(data.total_cost_usd)}</p>
+           </div>
+           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache</span>
++            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache (historis)</span>
+             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
+               {(data.total_cached_tokens ?? 0).toLocaleString()} tok
+             </p>
+           </div>
+           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
+-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat</span>
++            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat (historis)</span>
+             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
+               {(data.total_tokens_saved ?? 0).toLocaleString()} tok
+             </p>
+@@ -117,8 +136,8 @@ export function UsageView() {
+         className="rounded-[var(--radius-md)] border p-4"
+         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+       >
+-        <h2 className="text-sm font-semibold">{t.byModelTitle}</h2>
+-        {data.by_model.length === 0 ? (
++        <h2 className="text-sm font-semibold">{t.byModelTitle} · {hasToday ? "hari ini (UTC)" : "historis"}</h2>
++        {models.length === 0 ? (
+           <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
+             {t.emptyUsage}
+           </p>
+@@ -137,7 +156,7 @@ export function UsageView() {
+                 </tr>
+               </thead>
+               <tbody>
+-                {data.by_model.map((m) => (
++                {models.map((m) => (
+                   <tr key={m.model_id} className="border-b last:border-0" style={{ borderColor: "var(--border)" }}>
+                     <td className="py-2 font-mono">{m.model_id}</td>
+                     <td className="py-2">{m.requests}</td>
+@@ -167,14 +186,20 @@ export function UsageView() {
+           <ul className="mt-2 divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+             {data.recent.map((r) => (
+               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+-                <span className="font-mono">{r.model_id}</span>
++                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}</span>
+                 <span style={{ color: "var(--ink-muted)" }}>
+                   {r.tokens_in} in / {r.tokens_out} out
+                   {(r.cached_tokens ?? 0) > 0 ? ` · ${r.cached_tokens} cached` : ""}
+                   {(r.cost_usd ?? 0) > 0 ? ` · ${formatUsd(r.cost_usd)}` : ""}
+                   {r.cache_layer && r.cache_layer !== "none" ? ` · [${r.cache_layer}]` : ""}
+                   {" "}· {formatLatencyMs(r.latency_ms)} · {r.status}
++                  {r.usage_kind ? ` · ${r.usage_kind}` : " · provenance unknown"}
+                 </span>
++                {r.estimated_system_tokens != null && (
++                  <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
++                    Est: system {r.estimated_system_tokens} · history {r.estimated_history_tokens ?? 0} · tools {r.estimated_tool_tokens ?? 0}
++                  </span>
++                )}
+               </li>
+             ))}
+           </ul>
+diff --git a/apps/web/src/lib/usage.ts b/apps/web/src/lib/usage.ts
+index ab660e2..ad4ca8f 100644
+--- a/apps/web/src/lib/usage.ts
++++ b/apps/web/src/lib/usage.ts
+@@ -6,6 +6,10 @@ export interface UsageLogItem {
+   tokens_out: number;
+   cached_tokens?: number;
+   tokens_saved?: number;
++  usage_kind?: string | null;
++  estimated_system_tokens?: number | null;
++  estimated_history_tokens?: number | null;
++  estimated_tool_tokens?: number | null;
+   cost_usd?: number;
+   cache_layer?: string;
+   latency_ms: number;
+@@ -38,6 +42,15 @@ export interface UserUsageSummary {
+   total_cost_usd?: number;
+   by_model: ModelUsageItem[];
+   recent: UsageLogItem[];
++  today_by_model?: ModelUsageItem[];
++  today_usage_kind_tokens?: Record<string, number>;
++  today_by_source?: Array<{
++    source: string;
++    requests: number;
++    tokens_in: number;
++    tokens_out: number;
++    cached_tokens: number;
++  }>;
+ }
+ 
+ export function quotaPercent(used: number, quota: number): number {
+diff --git a/docs/api-token-budget.md b/docs/api-token-budget.md
+new file mode 100644
+index 0000000..d1a71a7
+--- /dev/null
++++ b/docs/api-token-budget.md
+@@ -0,0 +1,57 @@
++# API token budget and Cline — small VPS/PaaS
++
++Based on 7b24351. No new service or dependency. Keep one API worker.
++This change includes one additive Alembic migration (0013_api_usage_breakdown),
++four nullable columns on usage_logs. Back up PostgreSQL before redeploying;
++production startup/Docker already runs Alembic. Historical records remain intact
++and their provenance is displayed as unknown rather than guessed. Roll out API
++first, then frontend.
++
++## Settings
++
++- API_MAX_INPUT_TOKENS=16384: reject oversized *estimated* API inputs before contacting
++  provider. A value of 0 disables this deployment cap, not model context validation.
++- API_MAX_OUTPUT_TOKENS=4096: cap model/request output; set 2048 for short coding tasks
++  if quality permits. 0 uses model limit only.
++- API_ENFORCE_ESTIMATED_QUOTA=true: on cache misses cap output to the remaining
++  estimated daily quota. Reject if estimated input alone would consume the quota.
++  Serving scoped, zero-provider-token cache hits remains possible at the quota.
++  Estimates are model-independent heuristics, not exact tokenizer counts or hard spending
++  guarantees. Providers may add unseen context and report a different count. Existing
++  single-worker admission protects concurrent requests per account; multiple workers,
++  API provider hidden prompts, and web agent multi-step usage are not hard-budget reservations.
++- Actual reported tokens remain the accounting source when supplied; estimates fill
++  missing fields. Confirmed pre-inference HTTP 4xx rejections with no generated content
++  or usage are logged as rejected and count zero provider tokens; estimates remain visible.
++  Other errors/timeouts remain conservatively estimated. Historical usage is never rewritten.
++- Existing daily quota resets at midnight UTC (07:00 WIB). Admin Users can now set
++  token quotas individually; do not raise quotas for all users just to run a test.
++
++## Cline behavior
++
++The OpenAI-style API no longer adds the web chat personality system prompt.
++Client-supplied system messages and tool protocol are preserved; the gateway does
++not silently remove tool definitions, user context, or past tool-call/result pairs.
++Ordinary tool-free requests retain existing deterministic compression and scoped cache.
++When tools are present, the gateway must not replay cached completions: doing so can
++replay stale actions. Provider prefix caching remains available when supported.
++
++The gateway requests streaming usage from the provider, remembers explicitly unsupported
++stream_options for the current process, and forwards usage and cached-token details
++when the IDE requests stream_options.include_usage. Estimates include system,
++history (including tool results/call arguments), and tool schema separately.
++Input caps and output caps are protection, not automatic compression of Cline's
++client-generated context. Use a fresh focused task, avoid unnecessary tools or huge
++rules files, let the client compact context, and use provider/model prompt caching
++where supported. Do not claim a percentage of savings until a matched real task is
++benchmarked. Changing model, task or history is not an A/B benchmark.
++
++## Verification
++
++After backend redeploy, check /healthz and /usage/me as an authenticated test account.
++Confirm migration revision 0013, then run one short tool-free chat (MISS then HIT on
++identical request) and one small Cline task. Dashboard shows daily API/web and per-model
++totals, as well as historical cumulative stats. Headers include X-Harness-Estimated-Input,
++-System, -History, -Tools and -Max-Output on misses. A 400 input-limit error means no
++upstream call; 429 indicates insufficient daily estimated budget.
++Run pytest, Ruff, mypy, frontend lint, typecheck, tests, and a production build in CI/staging.

@@ -39,6 +39,7 @@ async def test_admin_rbac_models_keys_and_openai_v1(
     user_chat_limiter.reset()
     model_queue.reset()
     monkeypatch.setenv("ADMIN_BOOTSTRAP_EMAIL", "admin@example.com")
+    monkeypatch.setenv("API_ENFORCE_ESTIMATED_QUOTA", "false")
     get_settings.cache_clear()
 
     test_app = create_app()

@@ -27,10 +27,15 @@ class OpenAIMessage(BaseModel):
         return str(value)
 
 
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+
+
 class OpenAIChatRequest(BaseModel):
     model: str = Field(min_length=1, max_length=120)
     messages: list[OpenAIMessage] = Field(min_length=1, max_length=200)
     stream: bool = False
+    stream_options: StreamOptions | None = None
     max_tokens: int | None = Field(default=None, ge=1, le=128_000)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
