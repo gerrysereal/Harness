@@ -55,7 +55,7 @@ flowchart LR
 - **Streaming Tahan Timeout**: keepalive SSE setiap `5` detik, read-timeout `65` detik, deteksi error JSON di dalam stream SSE maupun non-SSE HTTP 200, pelestarian output `reasoning` bila token habis saat berpikir, serta tombol 1-klik **`Coba lagi`** di UI.
 
 ### 3. Advanced 5-Layer Cache & Hemat Token
-- **Exact Response Cache**: LRU + TTL (`0` token untuk query identik).
+- **Exact Response Cache**: LRU + TTL (`0` token untuk query identik dalam akun dan konfigurasi yang sama).
 - **Lightweight Semantic Cache**: cosine similarity TF-IDF + char 3-gram (`< 2 ms`, 0 beban RAM ML) untuk pertanyaan mirip.
 - **Context Summary Cache**: ringkasan history panjang (`conversations.context_summary`) disimpan di PostgreSQL dan dipakai ulang antar-turn.
 - **Provider Prompt Cache Telemetry**: membaca `prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` dari OpenAI/DeepSeek untuk pelaporan KV-cache dan perhitungan biaya diskon.
@@ -149,7 +149,9 @@ pnpm --filter @harness/web dev
 | `DATABASE_URL` | API | Connection string PostgreSQL (`postgresql+asyncpg://...` atau `postgresql://...`) |
 | `APP_SECRET_KEY` | API | Minimal 24 karakter acak untuk penandatanganan sesi |
 | `MODEL_KEY_ENCRYPTION_KEY` | API | Kunci Fernet (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`) |
-| `ADMIN_BOOTSTRAP_EMAIL` | API | Email yang otomatis dipromosikan menjadi `admin` saat signup/login |
+| `ADMIN_BOOTSTRAP_TOKEN` | API | Token bootstrap production acak minimal 32 karakter, kosongkan setelah admin pertama dibuat |
+| `MAX_INFLIGHT_CHAT_REQUESTS` | API | Batas request chat aktif per worker (default 16, maksimal satu per user) |
+| `ADMIN_BOOTSTRAP_EMAIL` | API | Email admin bootstrap; mode production wajib menyertakan token saat signup, tanpa promosi otomatis saat login |
 | `CORS_ORIGINS` | API | Daftar origin frontend dipisah koma (mis. `https://conduplex.my.id`) |
 | `COOKIE_DOMAIN` | API | Domain bersama untuk cookie lintas subdomain (mis. `.conduplex.my.id`) |
 | `SSE_KEEPALIVE_SEC` | API | `5.0` detik — menjaga koneksi SSE tetap aktif di balik Nginx/Cloudflare/Runara |

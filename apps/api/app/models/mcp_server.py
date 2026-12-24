@@ -16,7 +16,7 @@ class McpServer(Base):
     base_url: Mapped[str] = mapped_column(String(500), nullable=False)
     api_key_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    allow_all_users: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    allow_all_users: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     allowed_tools: Mapped[str] = mapped_column(Text, default="", nullable=False)
     cached_tools_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

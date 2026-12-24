@@ -265,9 +265,7 @@ async def generate_agent_sse_reply(
         history_turns.append(ChatTurn(role="user", content=f"Berkas terlampir:\n{file_context}"))
     if rag_ctx:
         history_turns.append(ChatTurn(role="user", content=rag_ctx))
-    history_turns.append(
-        ChatTurn(role="user", content=user_goal, images=tuple(attached_images))
-    )
+    history_turns.append(ChatTurn(role="user", content=user_goal, images=tuple(attached_images)))
 
     tokens_saved = 0
     if opt_cfg.compress_context:
@@ -477,10 +475,12 @@ async def generate_agent_sse_reply(
         )
         async for ev in v_stream:
             if isinstance(ev, ReasoningDeltaEvent):
-                yield format_sse("reasoning", {"content": ev.content})
+                if not guard_cfg.output_filter:
+                    yield format_sse("reasoning", {"content": ev.content})
             elif isinstance(ev, DeltaEvent):
                 final_chunks.append(ev.content)
-                yield format_sse("delta", {"content": ev.content})
+                if not guard_cfg.output_filter:
+                    yield format_sse("delta", {"content": ev.content})
             elif isinstance(ev, ErrorEvent):
                 had_error = True
                 yield format_sse(
@@ -499,9 +499,7 @@ async def generate_agent_sse_reply(
 
         total_tokens_in += verify_in
         total_tokens_out += (
-            verify_out
-            if verify_out is not None
-            else count_tokens("".join(final_chunks), model.id)
+            verify_out if verify_out is not None else count_tokens("".join(final_chunks), model.id)
         )
         total_cached_tokens += verify_cached
         yield format_sse(
@@ -513,6 +511,15 @@ async def generate_agent_sse_reply(
                 "latency_ms": int((time.monotonic() - verify_started) * 1000),
             },
         )
+        if guard_cfg.output_filter and final_chunks:
+            safe_text = inspect_text(
+                "".join(final_chunks),
+                direction="output",
+                redact_secrets=guard_cfg.redact_secrets,
+                redact_pii_id=guard_cfg.redact_pii_id,
+                check_injection=False,
+            ).sanitized_text
+            yield format_sse("delta", {"content": safe_text})
         finished_ok = True
     finally:
         ticket.release()
@@ -529,9 +536,7 @@ async def generate_agent_sse_reply(
             full_text = out_rep.sanitized_text
         if total_cached_tokens > 0:
             response_cache.record_provider_cached(total_cached_tokens)
-        cost_usd = calculate_cost_usd(
-            model, total_tokens_in, total_cached_tokens, total_tokens_out
-        )
+        cost_usd = calculate_cost_usd(model, total_tokens_in, total_cached_tokens, total_tokens_out)
         status_label = "ok" if finished_ok else ("error" if had_error else "cancelled")
         assistant_msg_id: uuid.UUID | None = None
 

@@ -1,5 +1,7 @@
+import json
 import math
 from dataclasses import dataclass
+from typing import Any
 
 from app.chat.prompt import SYSTEM_PROMPT
 
@@ -9,6 +11,8 @@ class ChatTurn:
     role: str
     content: str
     images: tuple[str, ...] = ()
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    tool_call_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -32,7 +36,12 @@ def count_tokens(text: str, model_id: str | None = None) -> int:
 
 
 def count_turn_tokens(turn: ChatTurn, model_id: str | None = None) -> int:
-    return count_tokens(turn.content, model_id) + 4
+    return (
+        count_tokens(turn.content, model_id)
+        + 4
+        + (count_tokens(json.dumps(turn.tool_calls), model_id) if turn.tool_calls else 0)
+        + (count_tokens(turn.tool_call_id, model_id) if turn.tool_call_id else 0)
+    )
 
 
 def _compact_summary(dropped: list[ChatTurn], max_tokens: int, model_id: str | None) -> ChatTurn:

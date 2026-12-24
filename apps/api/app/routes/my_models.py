@@ -151,6 +151,7 @@ async def discover_my_models(
             base_url=clean_url,
             api_key=payload.api_key.strip(),
             kind="openai",
+            public_only=get_settings().app_env != "development",
         )
     except Exception as exc:
         raise HTTPException(
@@ -182,9 +183,7 @@ async def batch_add_my_models(
     existing_count = int(
         (
             await db.scalar(
-                select(func.count(ModelConfig.id)).where(
-                    ModelConfig.owner_user_id == auth.user.id
-                )
+                select(func.count(ModelConfig.id)).where(ModelConfig.owner_user_id == auth.user.id)
             )
         )
         or 0
@@ -196,11 +195,9 @@ async def batch_add_my_models(
     for item in payload.models:
         raw_id = item.id.strip()
         scoped_id = f"{prefix}{raw_id}"[:120]
-        grp = (
-            item.group_name.strip()
-            or payload.group_name.strip()
-            or detect_model_group(raw_id)
-        )[:120]
+        grp = (item.group_name.strip() or payload.group_name.strip() or detect_model_group(raw_id))[
+            :120
+        ]
         if not grp.lower().startswith("api saya"):
             grp = f"API Saya · {grp}"[:120]
         display = (item.display_name.strip() or raw_id)[:160]

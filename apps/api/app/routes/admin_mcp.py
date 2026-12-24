@@ -23,7 +23,7 @@ class McpServerCreate(BaseModel):
     base_url: str = Field(min_length=8, max_length=500)
     api_key: str = Field(default="", max_length=500)
     enabled: bool = True
-    allow_all_users: bool = True
+    allow_all_users: bool = False
     allowed_tools: str = Field(default="", max_length=2000)
 
 

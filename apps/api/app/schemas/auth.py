@@ -13,6 +13,7 @@ class SignupRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     display_name: str = Field(min_length=1, max_length=120)
     locale: Literal["id", "en"] = "id"
+    admin_bootstrap_token: str | None = Field(default=None, max_length=256)
 
     @field_validator("email")
     @classmethod

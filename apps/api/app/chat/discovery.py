@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ModelConfig, ModelProvider
 from app.models.user import utcnow
 from app.security.crypto import decrypt_secret
+from app.security.public_http import PublicOnlyTransport
 
 _SKIP_PATTERNS = (
     "embed",
@@ -146,10 +147,17 @@ async def discover_provider_models(
     api_key: str = "",
     kind: str = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    public_only: bool = False,
 ) -> list[DiscoveredModel]:
     headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
     timeout = httpx.Timeout(20.0)
-    async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        transport=transport or (PublicOnlyTransport(https_only=True) if public_only else None),
+        follow_redirects=False,
+        trust_env=not public_only,
+    ) as client:
         if kind in ("auto", "ollama"):
             ollama_models = await _try_ollama_discovery(client, _ollama_root(base_url), headers)
             if ollama_models is not None:
@@ -220,9 +228,7 @@ async def sync_provider_models(
     for dm in discovered:
         found_ids.add(dm.id)
         group_label = (
-            f"{provider.name} · {detect_model_group(dm.id)}"
-            if use_subgroups
-            else provider.name
+            f"{provider.name} · {detect_model_group(dm.id)}" if use_subgroups else provider.name
         )[:120]
         row = existing_by_id.get(dm.id) or await db.get(ModelConfig, dm.id)
         if row is None:

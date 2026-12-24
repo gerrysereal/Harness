@@ -6,8 +6,12 @@ from typing import Any, Protocol
 import httpx
 
 from app.chat.budget import ChatTurn
+from app.config import get_settings
 from app.models.model_config import ModelConfig
 from app.security.crypto import decrypt_secret
+from app.security.public_http import PublicOnlyTransport, SSRFBlockedError
+
+MAX_UPSTREAM_CHARS = 512_000
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,7 @@ class DoneEvent:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     cached_tokens: int | None = None
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,14 @@ def _extract_error_detail(body: bytes) -> str:
 
 def _serialize_message(turn: ChatTurn) -> dict[str, Any]:
     if not turn.images:
-        return {"role": turn.role, "content": turn.content}
+        message: dict[str, Any] = {"role": turn.role, "content": turn.content}
+        if turn.tool_calls:
+            message["tool_calls"] = list(turn.tool_calls)
+            if not turn.content:
+                message["content"] = None
+        if turn.tool_call_id:
+            message["tool_call_id"] = turn.tool_call_id
+        return message
     parts: list[dict[str, Any]] = [{"type": "text", "text": turn.content}]
     for img_url in turn.images:
         parts.append({"type": "image_url", "image_url": {"url": img_url}})
@@ -89,6 +101,8 @@ class OpenAICompatibleProvider:
         *,
         max_tokens_override: int | None = None,
         reasoning_effort: str | None = None,
+        temperature_override: float | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         url = f"{model.base_url.rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -101,12 +115,16 @@ class OpenAICompatibleProvider:
             "model": model.effective_upstream_id,
             "messages": [_serialize_message(m) for m in messages],
             "max_tokens": max_tokens_override or model.max_output,
-            "temperature": model.temperature,
+            "temperature": (
+                temperature_override if temperature_override is not None else model.temperature
+            ),
             "top_p": 0.9,
             "stream": True,
         }
         if tools and model.supports_tools:
             base_payload["tools"] = tools
+            if tool_choice is not None:
+                base_payload["tool_choice"] = tool_choice
 
         attempts: list[dict[str, Any]] = []
         if reasoning_effort in ("low", "medium", "high") and reasoning_effort != "medium":
@@ -116,11 +134,25 @@ class OpenAICompatibleProvider:
         # Bounded read timeout prevents dead upstream proxies from hanging forever.
         timeout = httpx.Timeout(connect=20.0, read=65.0, write=30.0, pool=20.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            public_only = (
+                model.owner_user_id is not None and get_settings().app_env != "development"
+            )
+            transport = PublicOnlyTransport(https_only=True) if public_only else None
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                transport=transport,
+                trust_env=not public_only,
+                follow_redirects=False,
+            ) as client:
                 for idx, payload in enumerate(attempts):
                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
                         if resp.status_code >= 400:
-                            detail = _extract_error_detail(await resp.aread())
+                            error_buffer = bytearray()
+                            async for part in resp.aiter_bytes():
+                                error_buffer.extend(part[: max(0, 1024 - len(error_buffer))])
+                                if len(error_buffer) >= 1024:
+                                    break
+                            detail = _extract_error_detail(bytes(error_buffer))
                             low = detail.lower()
                             # Auto-fallback if upstream rejects reasoning_effort field.
                             if (
@@ -134,8 +166,7 @@ class OpenAICompatibleProvider:
                             ):
                                 continue
                             if has_images and any(
-                                k in low
-                                for k in ("image", "vision", "multimodal", "unsupported")
+                                k in low for k in ("image", "vision", "multimodal", "unsupported")
                             ):
                                 yield ErrorEvent(
                                     message=(
@@ -152,9 +183,16 @@ class OpenAICompatibleProvider:
                             return
 
                         emitted_content = False
+                        response_chars = 0
                         saw_done = False
                         non_sse_lines: list[str] = []
                         async for line in resp.aiter_lines():
+                            response_chars += len(line)
+                            if response_chars > MAX_UPSTREAM_CHARS:
+                                yield ErrorEvent(
+                                    message="Upstream response exceeded the safety size limit"
+                                )
+                                return
                             stripped = line.strip()
                             if not stripped or stripped.startswith(":"):
                                 continue
@@ -204,6 +242,8 @@ class OpenAICompatibleProvider:
                                 )
                             )
                         return
+        except SSRFBlockedError:
+            yield ErrorEvent(message="BYOK endpoint blocked by public network policy")
         except httpx.ReadTimeout:
             yield ErrorEvent(
                 message=(
@@ -257,6 +297,9 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
                     arguments_delta=str(fn.get("arguments", "")),
                 )
             )
+        finish_reason = first.get("finish_reason")
+        if isinstance(finish_reason, str):
+            events.append(DoneEvent(finish_reason=finish_reason))
     usage = data.get("usage")
     if isinstance(usage, dict):
         cached: int | None = None

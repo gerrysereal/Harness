@@ -24,6 +24,7 @@ from app.models.mcp_server import McpServer
 from app.models.user import utcnow
 from app.security.crypto import decrypt_secret
 from app.security.guard import inspect_text
+from app.security.public_http import PublicOnlyTransport
 from app.tools.web import SSRFBlockedError, validate_public_url
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -99,7 +100,13 @@ async def _mcp_request(
         headers["X-Role"] = actor_role
 
     timeout = httpx.Timeout(connect=10.0, read=timeout_sec, write=15.0, pool=15.0)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    public_only = get_settings().app_env != "development"
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=not public_only,
+        transport=PublicOnlyTransport(https_only=True) if public_only else None,
+    ) as client:
         init_payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -190,11 +197,7 @@ def parse_cached_tools(server: McpServer) -> list[dict[str, Any]]:
 
 
 def _allowed_name_set(allowed_tools_csv: str) -> set[str]:
-    return {
-        item.strip().lower()
-        for item in (allowed_tools_csv or "").split(",")
-        if item.strip()
-    }
+    return {item.strip().lower() for item in (allowed_tools_csv or "").split(",") if item.strip()}
 
 
 @dataclass(frozen=True)
@@ -225,9 +228,7 @@ async def load_allowed_mcp_tools(
             pub_name = make_mcp_tool_name(srv.name, tname)
             if pub_name in dispatch:
                 continue
-            dispatch[pub_name] = McpToolBinding(
-                server=srv, tool_name=tname, public_name=pub_name
-            )
+            dispatch[pub_name] = McpToolBinding(server=srv, tool_name=tname, public_name=pub_name)
             schemas.append(
                 {
                     "type": "function",
@@ -250,9 +251,33 @@ async def execute_mcp_tool(
     actor_role: str,
     use_cache: bool = True,
 ) -> str:
-    cacheable = use_cache and binding.tool_name in ToolResultCache.CACHEABLE_TOOLS
+    allowed = _allowed_name_set(binding.server.allowed_tools)
+    if (
+        not binding.server.enabled
+        or (actor_role != "admin" and not binding.server.allow_all_users)
+        or (allowed and binding.tool_name.lower() not in allowed)
+    ):
+        return "MCP tool denied by server access policy."
+    cacheable = (
+        bool(actor_id) and use_cache and binding.tool_name in ToolResultCache.CACHEABLE_TOOLS
+    )
     cache_key = (
-        ToolResultCache.build_key(str(binding.server.id), binding.tool_name, arguments)
+        ToolResultCache.build_key(
+            str(binding.server.id),
+            binding.tool_name,
+            arguments,
+            namespace=json.dumps(
+                [
+                    actor_id,
+                    actor_role,
+                    binding.server.base_url,
+                    binding.server.api_key_encrypted,
+                    binding.server.allowed_tools,
+                    binding.server.allow_all_users,
+                ],
+                separators=(",", ":"),
+            ),
+        )
         if cacheable
         else ""
     )

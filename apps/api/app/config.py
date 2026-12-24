@@ -34,8 +34,13 @@ class Settings(BaseSettings):
     extract_timeout_sec: float = 15.0
     max_chunk_tokens: int = 400
     default_user_rpm: int = 20
+    max_inflight_chat_requests: int = 16
+    response_cache_entries: int = 128
+    semantic_cache_entries: int = 64
+    tool_cache_entries: int = 64
     default_daily_token_quota: int = 100_000
     admin_bootstrap_email: str = ""
+    admin_bootstrap_token: str = ""
     web_fetch_timeout_sec: float = 10.0
     web_fetch_max_bytes: int = 200_000
     web_search_url: str = "https://html.duckduckgo.com/html/"
