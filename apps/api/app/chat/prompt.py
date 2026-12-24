@@ -15,5 +15,20 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_system_prompt(display_name: str, model_id: str) -> str:
-    return f"{SYSTEM_PROMPT} Active model: {display_name} ({model_id})."
+_EFFORT_HINTS: dict[str, str] = {
+    "low": (
+        "Effort: LOW. Be concise and direct: skip filler intros/outros, output only "
+        "essential code or brief key points, keep internal reasoning minimal."
+    ),
+    "medium": "",
+    "high": (
+        "Effort: HIGH. Think thoroughly and provide complete, production-ready code, "
+        "important edge cases, and clear architectural reasoning."
+    ),
+}
+
+
+def build_system_prompt(display_name: str, model_id: str, effort: str = "medium") -> str:
+    hint = _EFFORT_HINTS.get(effort, "")
+    suffix = f" {hint}" if hint else ""
+    return f"{SYSTEM_PROMPT} Active model: {display_name} ({model_id}).{suffix}"

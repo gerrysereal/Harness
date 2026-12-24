@@ -1,4 +1,8 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
+
+EffortLevel = Literal["low", "medium", "high"]
 
 
 class ModelPublic(BaseModel):
@@ -17,12 +21,15 @@ class ModelPublic(BaseModel):
 class ChatRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     model_id: str | None = Field(default=None, max_length=120)
+    effort: EffortLevel = "medium"
 
 
 class RegenerateRequest(BaseModel):
     model_id: str | None = Field(default=None, max_length=120)
+    effort: EffortLevel = "medium"
 
 
 class EditMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     model_id: str | None = Field(default=None, max_length=120)
+    effort: EffortLevel = "medium"

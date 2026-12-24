@@ -104,6 +104,42 @@ async def load_active_messages(
     )
 
 
+def _stream_from_provider(
+    provider: ChatProvider,
+    model: ModelConfig,
+    messages: list[ChatTurn],
+    tools: list[dict[str, object]] | None = None,
+    *,
+    max_tokens_override: int | None = None,
+    reasoning_effort: str | None = None,
+) -> AsyncIterator[
+    DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
+]:
+    if isinstance(provider, OpenAICompatibleProvider):
+        return provider.stream_chat(
+            model=model,
+            messages=messages,
+            tools=tools,
+            max_tokens_override=max_tokens_override,
+            reasoning_effort=reasoning_effort,
+        )
+    return provider.stream_chat(model=model, messages=messages, tools=tools)
+
+
+def _resolve_effort_limits(
+    model: ModelConfig, effort: str, margin: int
+) -> tuple[int, int]:
+    """Return (effective_context_limit, effective_max_output) for low/medium/high."""
+    if effort == "low":
+        max_out = min(model.max_output, 1536)
+        ctx = min(model.context_limit, 4096 + max_out + margin)
+        return ctx, max_out
+    if effort == "high":
+        max_out = min(8192, max(model.max_output, model.context_limit // 2))
+        return model.context_limit, max_out
+    return model.context_limit, model.max_output
+
+
 async def generate_sse_reply(
     db: AsyncSession,
     conv: Conversation,
@@ -113,6 +149,7 @@ async def generate_sse_reply(
     *,
     user_role: str = "user",
     bypass_cache: bool = False,
+    effort: str = "medium",
 ) -> AsyncIterator[str]:
     settings = get_settings()
     guard_cfg = await get_guard_settings(db)
@@ -147,9 +184,10 @@ async def generate_sse_reply(
         else:
             turns.append(ChatTurn(role=m.role, content=m.content))
 
-    usable_budget = max(
-        256, model.context_limit - model.max_output - settings.context_margin_tokens
+    eff_ctx, eff_max_out = _resolve_effort_limits(
+        model, effort, settings.context_margin_tokens
     )
+    usable_budget = max(256, eff_ctx - eff_max_out - settings.context_margin_tokens)
     file_context, seen_files = await build_attached_file_context(
         db, conv.id, user_id, max_file_tokens=int(usable_budget * 0.4)
     )
@@ -176,10 +214,10 @@ async def generate_sse_reply(
 
     budget = fit_context_budget(
         history=turns,
-        context_limit=model.context_limit,
-        max_output=model.max_output,
+        context_limit=eff_ctx,
+        max_output=eff_max_out,
         margin=settings.context_margin_tokens,
-        system_prompt=build_system_prompt(model.display_name, model.id),
+        system_prompt=build_system_prompt(model.display_name, model.id, effort=effort),
         model_id=model.id,
     )
     started = time.monotonic()
@@ -341,7 +379,14 @@ async def generate_sse_reply(
             round_deltas: list[str] = []
             xml_filter = XmlToolStreamFilter() if tools else None
             has_xml_calls = False
-            async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=tools):
+            async for ev in _stream_from_provider(
+                provider,
+                model,
+                convo_turns,
+                tools,
+                max_tokens_override=eff_max_out,
+                reasoning_effort=effort,
+            ):
                 if isinstance(ev, ReasoningDeltaEvent):
                     yield format_sse("reasoning", {"content": ev.content})
                 elif isinstance(ev, DeltaEvent):
@@ -465,7 +510,14 @@ async def generate_sse_reply(
                     ),
                 )
             )
-            async for ev in provider.stream_chat(model=model, messages=convo_turns, tools=None):
+            async for ev in _stream_from_provider(
+                provider,
+                model,
+                convo_turns,
+                None,
+                max_tokens_override=eff_max_out,
+                reasoning_effort=effort,
+            ):
                 if isinstance(ev, ReasoningDeltaEvent):
                     yield format_sse("reasoning", {"content": ev.content})
                 elif isinstance(ev, DeltaEvent):

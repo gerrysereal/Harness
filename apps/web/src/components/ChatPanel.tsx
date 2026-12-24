@@ -2,7 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
-import { ChatComposer } from "@/components/ChatComposer";
+import { ChatComposer, EffortLevel } from "@/components/ChatComposer";
 import { ContextSeenCard } from "@/components/ContextSeenCard";
 import {
   HarnessMark,
@@ -56,7 +56,19 @@ export function ChatPanel({
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [usedTools, setUsedTools] = useState<Array<{ server: string; tool: string }>>([]);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [effort, setEffort] = useState<EffortLevel>(() => {
+    if (typeof window === "undefined") return "medium";
+    const saved = window.localStorage.getItem("harness_effort");
+    return saved === "low" || saved === "high" ? saved : "medium";
+  });
   const [guardNotice, setGuardNotice] = useState<string | null>(null);
+
+  function onSelectEffort(next: EffortLevel) {
+    setEffort(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("harness_effort", next);
+    }
+  }
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -233,6 +245,7 @@ export function ChatPanel({
     void runStream(`/conversations/${convId}/chat`, {
       content: text,
       model_id: selectedModel || undefined,
+      effort,
     });
   }
 
@@ -254,6 +267,8 @@ export function ChatPanel({
       models={models}
       selectedModel={selectedModel}
       onSelectModel={onSelectModel}
+      effort={effort}
+      onSelectEffort={onSelectEffort}
       attachedFiles={attachedFiles}
       onFilesChanged={() => void loadFiles()}
       t={t}
@@ -415,6 +430,7 @@ export function ChatPanel({
                                   void runStream(`/conversations/${convId}/messages/${m.id}/edit`, {
                                     content: next,
                                     model_id: selectedModel || undefined,
+                                    effort,
                                   });
                                 }
                               }}
@@ -493,6 +509,7 @@ export function ChatPanel({
                               onClick={() =>
                                 void runStream(`/conversations/${convId}/regenerate`, {
                                   model_id: selectedModel || undefined,
+                                  effort,
                                 })
                               }
                               className="inline-flex items-center gap-1 transition hover:text-[var(--ink)]"

@@ -83,6 +83,9 @@ class OpenAICompatibleProvider:
         model: ModelConfig,
         messages: list[ChatTurn],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        max_tokens_override: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         url = f"{model.base_url.rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -91,51 +94,70 @@ class OpenAICompatibleProvider:
             headers["Authorization"] = f"Bearer {api_key}"
 
         has_images = any(m.images for m in messages)
-        payload: dict[str, Any] = {
+        base_payload: dict[str, Any] = {
             "model": model.effective_upstream_id,
             "messages": [_serialize_message(m) for m in messages],
-            "max_tokens": model.max_output,
+            "max_tokens": max_tokens_override or model.max_output,
             "temperature": model.temperature,
             "top_p": 0.9,
             "stream": True,
         }
         if tools and model.supports_tools:
-            payload["tools"] = tools
+            base_payload["tools"] = tools
+
+        attempts: list[dict[str, Any]] = []
+        if reasoning_effort in ("low", "medium", "high") and reasoning_effort != "medium":
+            attempts.append({**base_payload, "reasoning_effort": reasoning_effort})
+        attempts.append(base_payload)
 
         timeout = httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    if resp.status_code >= 400:
-                        detail = _extract_error_detail(await resp.aread())
-                        low = detail.lower()
-                        if has_images and any(
-                            k in low for k in ("image", "vision", "multimodal", "unsupported")
-                        ):
-                            yield ErrorEvent(
-                                message=(
-                                    f"Model '{model.display_name}' tidak mendukung pembacaan "
-                                    "gambar (vision). Pilih model yang mendukung vision "
-                                    "(mis. qwen2.5vl, llama3.2-vision, gemma3, GPT-4o, Gemini)."
+                for idx, payload in enumerate(attempts):
+                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                        if resp.status_code >= 400:
+                            detail = _extract_error_detail(await resp.aread())
+                            low = detail.lower()
+                            # Auto-fallback if upstream rejects reasoning_effort field.
+                            if (
+                                idx == 0
+                                and len(attempts) > 1
+                                and resp.status_code in (400, 422)
+                                and any(
+                                    k in low
+                                    for k in ("reasoning_effort", "unknown", "extra", "invalid")
                                 )
+                            ):
+                                continue
+                            if has_images and any(
+                                k in low
+                                for k in ("image", "vision", "multimodal", "unsupported")
+                            ):
+                                yield ErrorEvent(
+                                    message=(
+                                        f"Model '{model.display_name}' tidak mendukung pembacaan "
+                                        "gambar (vision). Pilih model yang mendukung vision "
+                                        "(mis. qwen2.5vl, llama3.2-vision, gemma3, GPT-4o, Gemini)."
+                                    )
+                                )
+                                return
+                            suffix = f": {detail}" if detail else ""
+                            yield ErrorEvent(
+                                message=f"Model upstream error ({resp.status_code}){suffix}"
                             )
                             return
-                        suffix = f": {detail}" if detail else ""
-                        yield ErrorEvent(
-                            message=f"Model upstream error ({resp.status_code}){suffix}"
-                        )
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw:
+                                continue
+                            if raw == "[DONE]":
+                                yield DoneEvent()
+                                return
+                            for ev in _parse_chunk(raw):
+                                yield ev
                         return
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if not raw:
-                            continue
-                        if raw == "[DONE]":
-                            yield DoneEvent()
-                            return
-                        for ev in _parse_chunk(raw):
-                            yield ev
         except httpx.HTTPError as exc:
             yield ErrorEvent(message=f"Cannot reach model endpoint: {exc.__class__.__name__}")
 

@@ -13,7 +13,13 @@ from app.capacity.limits import enforce_user_capacity, record_usage
 from app.capacity.queue import model_queue
 from app.chat.budget import ChatTurn, count_tokens, fit_context_budget
 from app.chat.optimizer import optimize_turns, response_cache
-from app.chat.provider import ChatProvider, DeltaEvent, DoneEvent, ErrorEvent
+from app.chat.provider import (
+    ChatProvider,
+    DeltaEvent,
+    DoneEvent,
+    ErrorEvent,
+    OpenAICompatibleProvider,
+)
 from app.chat.service import get_chat_provider, resolve_model
 from app.chat.sse import SSE_HEADERS, stream_with_keepalive
 from app.config import get_settings
@@ -221,9 +227,18 @@ async def v1_chat_completions(
             try:
                 async for _pos in ticket.wait_positions():
                     pass
-                async for ev in provider.stream_chat(
-                    model=model, messages=turns, tools=payload.tools
-                ):
+                stream_iter = (
+                    provider.stream_chat(
+                        model=model,
+                        messages=turns,
+                        tools=payload.tools,
+                        max_tokens_override=payload.max_tokens,
+                        reasoning_effort=payload.reasoning_effort,
+                    )
+                    if isinstance(provider, OpenAICompatibleProvider)
+                    else provider.stream_chat(model=model, messages=turns, tools=payload.tools)
+                )
+                async for ev in stream_iter:
                     if isinstance(ev, DeltaEvent):
                         chunks.append(ev.content)
                         chunk_obj = {
@@ -303,7 +318,18 @@ async def v1_chat_completions(
     try:
         async for _pos in ticket.wait_positions():
             pass
-        async for ev in provider.stream_chat(model=model, messages=turns, tools=payload.tools):
+        stream_iter = (
+            provider.stream_chat(
+                model=model,
+                messages=turns,
+                tools=payload.tools,
+                max_tokens_override=payload.max_tokens,
+                reasoning_effort=payload.reasoning_effort,
+            )
+            if isinstance(provider, OpenAICompatibleProvider)
+            else provider.stream_chat(model=model, messages=turns, tools=payload.tools)
+        )
+        async for ev in stream_iter:
             if isinstance(ev, DeltaEvent):
                 chunks.append(ev.content)
             elif isinstance(ev, ErrorEvent):

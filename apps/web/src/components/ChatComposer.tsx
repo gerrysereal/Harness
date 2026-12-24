@@ -19,6 +19,8 @@ function isImageFile(f: FileItem): boolean {
   return IMAGE_EXTS.has((f.extension || "").toLowerCase());
 }
 
+export type EffortLevel = "low" | "medium" | "high";
+
 interface ChatComposerProps {
   convId: string;
   csrf: string;
@@ -30,6 +32,8 @@ interface ChatComposerProps {
   models: ModelPublic[];
   selectedModel: string;
   onSelectModel: (id: string) => void;
+  effort: EffortLevel;
+  onSelectEffort: (effort: EffortLevel) => void;
   attachedFiles: FileItem[];
   onFilesChanged: () => void;
   t: Messages;
@@ -46,6 +50,8 @@ export function ChatComposer({
   models,
   selectedModel,
   onSelectModel,
+  effort,
+  onSelectEffort,
   attachedFiles,
   onFilesChanged,
   t,
@@ -219,6 +225,36 @@ export function ChatComposer({
               ))
             )}
           </select>
+
+          <div
+            className="inline-flex items-center rounded-full border p-0.5 text-[11px] font-medium"
+            style={{ background: "var(--surface-muted)", borderColor: "var(--border)" }}
+            role="group"
+            aria-label="Effort"
+            title="Low: hemat token · Med: seimbang · High: mendalam"
+          >
+            {(
+              [
+                ["low", "Low"],
+                ["medium", "Med"],
+                ["high", "High"],
+              ] as const
+            ).map(([lvl, label]) => (
+              <button
+                key={lvl}
+                type="button"
+                disabled={streaming}
+                onClick={() => onSelectEffort(lvl)}
+                className="rounded-full px-2.5 py-1 transition disabled:opacity-50"
+                style={{
+                  background: effort === lvl ? "var(--accent)" : "transparent",
+                  color: effort === lvl ? "var(--accent-ink)" : "var(--ink-muted)",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
           <label
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
