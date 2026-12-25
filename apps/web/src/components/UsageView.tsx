@@ -186,7 +186,7 @@ export function UsageView() {
           <ul className="mt-2 divide-y text-xs" style={{ borderColor: "var(--border)" }}>
             {data.recent.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}</span>
+                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}{r.api_profile ? ` · ${r.api_profile}` : ""}</span>
                 <span style={{ color: "var(--ink-muted)" }}>
                   {r.tokens_in} in / {r.tokens_out} out
                   {(r.cached_tokens ?? 0) > 0 ? ` · ${r.cached_tokens} cached` : ""}
@@ -198,6 +198,17 @@ export function UsageView() {
                     ? ` · ${r.tokens_saved} saved${r.status === "cache_hit" ? "" : " (est.)"}`
                     : ""}
                 </span>
+                {r.error_code && (
+                  <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
+                    {r.error_code}{r.upstream_status != null ? ` · upstream HTTP ${r.upstream_status}` : ""}
+                    {r.request_id ? ` · ${r.request_id}` : ""}
+                  </span>
+                )}
+                {r.context_saved_estimate != null && (
+                  <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
+                    Context saved (est.): {r.context_saved_estimate} tok
+                  </span>
+                )}
                 {r.estimated_system_tokens != null && (
                   <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
                     Est: system {r.estimated_system_tokens} · messages {r.estimated_history_tokens ?? 0} · tool definitions {r.estimated_tool_tokens ?? 0}

@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -48,6 +49,7 @@ from app.security.guard import (
 from app.tools.settings import get_guard_settings, get_optimizer_settings
 
 router = APIRouter(prefix="/v1", tags=["openai-v1"])
+logger = logging.getLogger(__name__)
 
 
 @router.get("/compact/models")
@@ -203,6 +205,9 @@ async def v1_chat_completions(
             turns.append(replace(t, content=rep.sanitized_text))
         else:
             turns.append(t)
+    api_profile = (
+        ("compact" if opt_cfg.compress_context else "passthrough") if compact_mode else "standard"
+    )
     compact_saved = 0
     # Run Guard on the original messages before replacing any duplicate context.
     if compact_mode and opt_cfg.compress_context:
@@ -311,6 +316,25 @@ async def v1_chat_completions(
             )
         return result
 
+    def error_headers(code: str, upstream_status: int | None = None) -> dict[str, str]:
+        return {
+            "X-Harness-Request-ID": completion_id,
+            "X-Harness-Error-Code": code,
+            **({"X-Harness-Upstream-Status": str(upstream_status)} if upstream_status else {}),
+        }
+
+    def log_failure(label: str, code: str | None, upstream_status: int | None) -> None:
+        if label in ("error", "rejected"):
+            logger.warning(
+                "API completion failed request_id=%s profile=%s status=%s "
+                "code=%s upstream_status=%s",
+                completion_id,
+                api_profile,
+                label,
+                code,
+                upstream_status,
+            )
+
     if cached is not None:
         cached_content = guard_output(cached.content)
         total_saved = cached.tokens_in + cached.tokens_out + tokens_saved
@@ -327,11 +351,14 @@ async def v1_chat_completions(
             status_label="cache_hit",
             source="api",
             usage_kind="cache",
+            api_profile=api_profile,
+            request_id=completion_id,
             estimated_system_tokens=system_est,
             estimated_history_tokens=history_est,
             estimated_tool_tokens=tool_est,
         )
         cache_headers = {
+            "X-Harness-Request-ID": completion_id,
             "X-Harness-Estimated-Input": str(prompt_est),
             "X-Harness-Cache": "HIT",
             "X-Harness-Cache-Layer": cache_hit_layer,
@@ -440,6 +467,7 @@ async def v1_chat_completions(
     # Do not cache incomplete or lower-budget answers under the full-generation cache key.
     cache_eligible = cache_eligible and max_output == requested_max
     miss_headers = {
+        "X-Harness-Request-ID": completion_id,
         "X-Harness-Estimated-Input": str(prompt_est),
         "X-Harness-Estimated-System": str(system_est),
         "X-Harness-Estimated-History": str(history_est),
@@ -452,7 +480,7 @@ async def v1_chat_completions(
     if compact_mode:
         miss_headers.update(
             {
-                "X-Harness-Context-Mode": "compact" if opt_cfg.compress_context else "passthrough",
+                "X-Harness-Context-Mode": api_profile,
                 "X-Harness-Context-Input-Before": str(prompt_est + compact_saved),
                 "X-Harness-Context-Saved-Estimate": str(compact_saved),
             }
@@ -471,6 +499,8 @@ async def v1_chat_completions(
             tokens_out_reported: int | None = None
             cached_tokens = 0
             status_label = "cancelled"
+            error_code: str | None = None
+            upstream_status: int | None = None
             calls: dict[int, dict[str, str]] = {}
             finish_reason = "stop"
             ticket = model_queue.enqueue(model.id, model.concurrency_limit)
@@ -526,7 +556,15 @@ async def v1_chat_completions(
                             )
                             else "error"
                         )
-                        error_obj = {"error": {"message": guard_output(ev.message)}}
+                        error_code, upstream_status = ev.code, ev.upstream_status
+                        error_obj = {
+                            "error": {
+                                "message": guard_output(ev.message),
+                                "code": error_code,
+                                "upstream_status": upstream_status,
+                                "request_id": completion_id,
+                            }
+                        }
                         yield f"data: {json.dumps(error_obj)}\n\n"
                         return
                     elif isinstance(ev, DoneEvent):
@@ -543,7 +581,15 @@ async def v1_chat_completions(
                     safe_calls = completed_calls(calls)
                 except ValueError as exc:
                     status_label = "error"
-                    yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
+                    error_code = "invalid_tool_call"
+                    error_obj = {
+                        "error": {
+                            "message": str(exc),
+                            "code": error_code,
+                            "request_id": completion_id,
+                        }
+                    }
+                    yield f"data: {json.dumps(error_obj)}\n\n"
                     return
                 if guard_cfg.output_filter and chunks:
                     guarded_content = guard_output("".join(chunks))
@@ -617,6 +663,17 @@ async def v1_chat_completions(
                     }
                     yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
+            except Exception:
+                status_label = "error"
+                error_code = "gateway_error"
+                error_obj = {
+                    "error": {
+                        "message": "Completion gateway failed",
+                        "code": error_code,
+                        "request_id": completion_id,
+                    }
+                }
+                yield f"data: {json.dumps(error_obj)}\n\n"
             finally:
                 ticket.release()
                 if ticket.granted:
@@ -660,6 +717,7 @@ async def v1_chat_completions(
                         response_cache.record_provider_cached(cached_tokens)
                     if compact_saved and status_label == "ok":
                         response_cache.record_compression_saved(compact_saved)
+                    log_failure(status_label, error_code, upstream_status)
                     await record_usage(
                         db,
                         user_id=user.id,
@@ -685,6 +743,11 @@ async def v1_chat_completions(
                         estimated_system_tokens=system_est,
                         estimated_history_tokens=history_est,
                         estimated_tool_tokens=tool_est,
+                        api_profile=api_profile,
+                        context_saved_estimate=compact_saved if compact_mode else None,
+                        error_code=error_code,
+                        upstream_status=upstream_status,
+                        request_id=completion_id,
                     )
 
         wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
@@ -705,6 +768,8 @@ async def v1_chat_completions(
     calls: dict[int, dict[str, str]] = {}
     finish_reason = "stop"
     status_label = "cancelled"
+    error_code: str | None = None
+    upstream_status: int | None = None
     ticket = model_queue.enqueue(model.id, model.concurrency_limit)
     try:
         async for _pos in ticket.wait_positions():
@@ -736,8 +801,11 @@ async def v1_chat_completions(
                     and not (chunks or calls or reason_est or input_reported or tokens_out_reported)
                     else "error"
                 )
+                error_code, upstream_status = ev.code, ev.upstream_status
                 raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY, detail=guard_output(ev.message)
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=guard_output(ev.message),
+                    headers=error_headers(error_code, upstream_status),
                 )
             elif isinstance(ev, DoneEvent):
                 if ev.finish_reason:
@@ -753,8 +821,23 @@ async def v1_chat_completions(
             safe_calls = completed_calls(calls)
         except ValueError as exc:
             status_label = "error"
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            error_code = "invalid_tool_call"
+            raise HTTPException(
+                status_code=502,
+                detail=str(exc),
+                headers=error_headers(error_code),
+            ) from exc
         status_label = "ok"
+    except HTTPException:
+        raise
+    except Exception as exc:
+        status_label = "error"
+        error_code = "gateway_error"
+        raise HTTPException(
+            status_code=502,
+            detail="Completion gateway failed",
+            headers=error_headers(error_code),
+        ) from exc
     finally:
         ticket.release()
         if ticket.granted:
@@ -773,6 +856,7 @@ async def v1_chat_completions(
                 response_cache.record_provider_cached(cached_tokens)
             if compact_saved and status_label == "ok":
                 response_cache.record_compression_saved(compact_saved)
+            log_failure(status_label, error_code, upstream_status)
             await record_usage(
                 db,
                 user_id=user.id,
@@ -798,6 +882,11 @@ async def v1_chat_completions(
                 estimated_system_tokens=system_est,
                 estimated_history_tokens=history_est,
                 estimated_tool_tokens=tool_est,
+                api_profile=api_profile,
+                context_saved_estimate=compact_saved if compact_mode else None,
+                error_code=error_code,
+                upstream_status=upstream_status,
+                request_id=completion_id,
             )
 
     content = "".join(chunks)

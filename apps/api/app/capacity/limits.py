@@ -153,6 +153,11 @@ async def record_usage(
     estimated_system_tokens: int | None = None,
     estimated_history_tokens: int | None = None,
     estimated_tool_tokens: int | None = None,
+    api_profile: str | None = None,
+    context_saved_estimate: int | None = None,
+    error_code: str | None = None,
+    upstream_status: int | None = None,
+    request_id: str | None = None,
 ) -> UsageLog:
     row = UsageLog(
         user_id=user_id,
@@ -167,6 +172,11 @@ async def record_usage(
         estimated_system_tokens=estimated_system_tokens,
         estimated_history_tokens=estimated_history_tokens,
         estimated_tool_tokens=estimated_tool_tokens,
+        api_profile=api_profile,
+        context_saved_estimate=context_saved_estimate,
+        error_code=error_code,
+        upstream_status=upstream_status,
+        request_id=request_id,
         cost_usd=max(0.0, cost_usd),
         cache_layer=cache_layer[:24],
         latency_ms=max(0, latency_ms),

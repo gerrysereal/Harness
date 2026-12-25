@@ -10,6 +10,11 @@ export interface UsageLogItem {
   estimated_system_tokens?: number | null;
   estimated_history_tokens?: number | null;
   estimated_tool_tokens?: number | null;
+  api_profile?: string | null;
+  context_saved_estimate?: number | null;
+  error_code?: string | null;
+  upstream_status?: number | null;
+  request_id?: string | null;
   cost_usd?: number;
   cache_layer?: string;
   latency_ms: number;
