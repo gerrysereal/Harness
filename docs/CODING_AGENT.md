@@ -63,3 +63,27 @@ terkini dan hasil tools. Tools berarti definisi schema, bukan jumlah eksekusi.
 Pakai satu task dummy baru per profil, dengan model, scope file, konfigurasi
 dan permintaan yang sama. Hentikan perbandingan jika task gagal atau meminta
 langkah yang tidak perlu. Tidak perlu menambah kuota.
+
+### Diagnosing failed API requests
+
+The usage history and JSON export include `api_profile` (`standard`,
+`compact`, or `passthrough`), `context_saved_estimate` (local estimate,
+including zero for compact requests), `error_code`, `upstream_status` when
+known, and `request_id`. Older records have null diagnostics, not inferred
+values. Match `X-Harness-Request-ID` to a sanitized API log entry if needed;
+SSE errors carry the same ID and a stable error code. A streaming HTTP 200
+alone does not establish success.
+
+A definite pre-connect failure (connection/pool timeout, connection error,
+or public-network policy rejection) contributes zero provider tokens if
+no usage or output was observed. An explicit upstream rejection is also
+zero under that condition. Mid-stream/read/write failures and unknown
+upstream failures retain conservative estimates when reported usage is
+missing; reported tokens are preserved even when the response fails.
+No automatic retries are added for ambiguous failures. Incomplete streams
+must not be cached as complete answers.
+
+For fair A/B testing, restore **and save** the identical initial project
+before both fresh tasks. Compare the sum of reported/mixed/estimated
+usage separately, count failed requests, and validate the code outcome.
+A zero compact estimate means no qualifying duplicate was removed.

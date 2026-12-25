@@ -44,6 +44,8 @@ class DoneEvent:
 class ErrorEvent:
     message: str
     upstream_rejected: bool = False
+    code: str = "upstream_error"
+    upstream_status: int | None = None
 
 
 StreamEvent = DeltaEvent | ReasoningDeltaEvent | ToolCallDeltaEvent | DoneEvent | ErrorEvent
@@ -153,7 +155,7 @@ class OpenAICompatibleProvider:
             ) as client:
                 for _attempt in range(3):
                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                        if resp.status_code >= 400:
+                        if not 200 <= resp.status_code < 300:
                             error_buffer = bytearray()
                             async for part in resp.aiter_bytes():
                                 error_buffer.extend(part[: max(0, 1024 - len(error_buffer))])
@@ -185,7 +187,10 @@ class OpenAICompatibleProvider:
                                         f"Model '{model.display_name}' tidak mendukung pembacaan "
                                         "gambar (vision). Pilih model yang mendukung vision "
                                         "(mis. qwen2.5vl, llama3.2-vision, gemma3, GPT-4o, Gemini)."
-                                    )
+                                    ),
+                                    upstream_rejected=resp.status_code in (400, 422),
+                                    code="upstream_vision_unsupported",
+                                    upstream_status=resp.status_code,
                                 )
                                 return
                             suffix = f": {detail}" if detail else ""
@@ -193,18 +198,22 @@ class OpenAICompatibleProvider:
                                 message=f"Model upstream error ({resp.status_code}){suffix}",
                                 upstream_rejected=resp.status_code
                                 in (400, 401, 403, 404, 422, 429),
+                                code="upstream_http",
+                                upstream_status=resp.status_code,
                             )
                             return
 
                         emitted_content = False
                         response_chars = 0
-                        saw_done = False
+                        saw_finish = False
                         non_sse_lines: list[str] = []
                         async for line in resp.aiter_lines():
                             response_chars += len(line)
                             if response_chars > MAX_UPSTREAM_CHARS:
                                 yield ErrorEvent(
-                                    message="Upstream response exceeded the safety size limit"
+                                    message="Upstream response exceeded the safety size limit",
+                                    code="upstream_size_limit",
+                                    upstream_status=resp.status_code,
                                 )
                                 return
                             stripped = line.strip()
@@ -218,13 +227,21 @@ class OpenAICompatibleProvider:
                             if not raw:
                                 continue
                             if raw == "[DONE]":
-                                saw_done = True
+                                if not emitted_content and not saw_finish:
+                                    yield ErrorEvent(
+                                        "Upstream returned an empty stream",
+                                        code="upstream_empty",
+                                        upstream_status=resp.status_code,
+                                    )
+                                    return
                                 yield DoneEvent()
                                 return
                             for ev in _parse_chunk(raw):
                                 if isinstance(ev, ErrorEvent):
                                     yield ev
                                     return
+                                if isinstance(ev, DoneEvent) and ev.finish_reason:
+                                    saw_finish = True
                                 if isinstance(
                                     ev, (DeltaEvent, ReasoningDeltaEvent, ToolCallDeltaEvent)
                                 ):
@@ -245,28 +262,61 @@ class OpenAICompatibleProvider:
                                 if err_detail
                                 else "Model upstream mengembalikan respons kosong."
                             )
-                            yield ErrorEvent(message=err_msg)
+                            yield ErrorEvent(
+                                message=err_msg,
+                                code="upstream_invalid_response",
+                                upstream_status=resp.status_code,
+                            )
                             return
 
-                        if not emitted_content and not saw_done:
+                        if not emitted_content and not saw_finish:
                             yield ErrorEvent(
                                 message=(
                                     f"Model '{model.display_name}' menutup koneksi tanpa mengirim "
                                     "jawaban (kemungkinan timeout/rate-limit upstream)."
-                                )
+                                ),
+                                code="upstream_empty",
+                                upstream_status=resp.status_code,
+                            )
+                        elif not saw_finish:
+                            # Do not turn a cut-off stream into a cacheable successful answer.
+                            yield ErrorEvent(
+                                "Upstream stream ended before a completion marker",
+                                code="upstream_incomplete",
+                                upstream_status=resp.status_code,
                             )
                         return
         except SSRFBlockedError:
-            yield ErrorEvent(message="BYOK endpoint blocked by public network policy")
+            yield ErrorEvent(
+                message="BYOK endpoint blocked by public network policy",
+                upstream_rejected=True,
+                code="network_policy",
+            )
+        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout) as exc:
+            # No completion request reached the upstream on this attempt.
+            # The only earlier attempts were explicit parameter rejections.
+            yield ErrorEvent(
+                message=f"Cannot connect to model endpoint: {exc.__class__.__name__}",
+                upstream_rejected=True,
+                code={
+                    httpx.ConnectTimeout: "connect_timeout",
+                    httpx.ConnectError: "connect_error",
+                    httpx.PoolTimeout: "pool_timeout",
+                }.get(type(exc), "connect_error"),
+            )
         except httpx.ReadTimeout:
             yield ErrorEvent(
                 message=(
                     f"Timeout menunggu respons dari model '{model.display_name}' (>65 detik). "
                     "Coba ulangi atau pilih model lain."
-                )
+                ),
+                code="read_timeout",
             )
         except httpx.HTTPError as exc:
-            yield ErrorEvent(message=f"Cannot reach model endpoint: {exc.__class__.__name__}")
+            yield ErrorEvent(
+                message=f"Cannot reach model endpoint: {exc.__class__.__name__}",
+                code="transport_error",
+            )
 
 
 def _parse_chunk(raw: str) -> list[StreamEvent]:
@@ -277,17 +327,50 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
     if not isinstance(data, dict):
         return []
 
-    # Catch HTTP 200 in-stream JSON error payloads from 3rd-party OpenAI proxies.
+    usage = data.get("usage")
+    usage_events: list[StreamEvent] = []
+    if isinstance(usage, dict):
+
+        def token_count(value: Any) -> int | None:
+            return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
+
+        details = usage.get("prompt_tokens_details")
+        cached = token_count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        if cached is None:
+            cached = token_count(usage.get("prompt_cache_hit_tokens"))
+        usage_events.append(
+            DoneEvent(
+                prompt_tokens=token_count(usage.get("prompt_tokens")),
+                completion_tokens=token_count(usage.get("completion_tokens")),
+                cached_tokens=cached,
+            )
+        )
+
+    # Keep provider-reported usage even if the same HTTP 200 envelope reports an error.
     err_obj = data.get("error")
-    if isinstance(err_obj, dict):
-        msg = str(err_obj.get("message") or err_obj.get("code") or "Upstream error")[:220]
-        return [ErrorEvent(message=f"Model upstream error: {msg}")]
-    if isinstance(err_obj, str) and err_obj.strip():
-        return [ErrorEvent(message=f"Model upstream error: {err_obj.strip()[:220]}")]
+    if isinstance(err_obj, dict) or (isinstance(err_obj, str) and err_obj.strip()):
+        msg = (
+            str(err_obj.get("message") or err_obj.get("code") or "Upstream error")
+            if isinstance(err_obj, dict)
+            else err_obj.strip()
+        )[:220]
+        return [
+            *usage_events,
+            ErrorEvent(
+                message=f"Model upstream error: {msg}",
+                code="upstream_stream_error",
+                upstream_status=200,
+            ),
+        ]
 
     events: list[StreamEvent] = []
     choices = data.get("choices") or []
-    if choices and isinstance(choices[0], dict):
+    if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+        return [
+            *usage_events,
+            ErrorEvent("Invalid upstream choices", code="upstream_protocol", upstream_status=200),
+        ]
+    if choices:
         first = choices[0]
         raw_delta = first.get("delta")
         raw_msg = first.get("message")
@@ -301,32 +384,47 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
             events.append(ReasoningDeltaEvent(content=reasoning))
         if isinstance(delta.get("content"), str) and delta["content"]:
             events.append(DeltaEvent(content=delta["content"]))
-        for tc in delta.get("tool_calls") or []:
+        tool_calls = delta.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            return [
+                *usage_events,
+                ErrorEvent(
+                    "Invalid upstream tool calls", code="upstream_protocol", upstream_status=200
+                ),
+            ]
+        for tc in tool_calls:
+            if not isinstance(tc, dict) or not isinstance(tc.get("function") or {}, dict):
+                return [
+                    *usage_events,
+                    ErrorEvent(
+                        "Invalid upstream tool call", code="upstream_protocol", upstream_status=200
+                    ),
+                ]
             fn = tc.get("function") or {}
+            if (
+                type(tc.get("index", 0)) is not int
+                or tc.get("index", 0) < 0
+                or (tc.get("id") is not None and not isinstance(tc["id"], str))
+                or (fn.get("name") is not None and not isinstance(fn["name"], str))
+                or (fn.get("arguments") is not None and not isinstance(fn["arguments"], str))
+            ):
+                return [
+                    *usage_events,
+                    ErrorEvent(
+                        "Invalid upstream tool call fields",
+                        code="upstream_protocol",
+                        upstream_status=200,
+                    ),
+                ]
             events.append(
                 ToolCallDeltaEvent(
                     index=int(tc.get("index", 0)),
                     call_id=tc.get("id"),
                     name=fn.get("name"),
-                    arguments_delta=str(fn.get("arguments", "")),
+                    arguments_delta=fn.get("arguments") or "",
                 )
             )
         finish_reason = first.get("finish_reason")
         if isinstance(finish_reason, str):
             events.append(DoneEvent(finish_reason=finish_reason))
-    usage = data.get("usage")
-    if isinstance(usage, dict):
-        cached: int | None = None
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
-            cached = int(details["cached_tokens"])
-        elif isinstance(usage.get("prompt_cache_hit_tokens"), int):
-            cached = int(usage["prompt_cache_hit_tokens"])
-        events.append(
-            DoneEvent(
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-                cached_tokens=cached,
-            )
-        )
-    return events
+    return [*events, *usage_events]

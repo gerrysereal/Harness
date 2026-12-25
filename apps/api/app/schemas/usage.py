@@ -18,6 +18,11 @@ class UsageLogOut(BaseModel):
     estimated_system_tokens: int | None = None
     estimated_history_tokens: int | None = None
     estimated_tool_tokens: int | None = None
+    api_profile: str | None = None
+    context_saved_estimate: int | None = None
+    error_code: str | None = None
+    upstream_status: int | None = None
+    request_id: str | None = None
     cost_usd: float = 0.0
     cache_layer: str = "none"
     latency_ms: int
