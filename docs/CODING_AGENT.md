@@ -87,3 +87,29 @@ For fair A/B testing, restore **and save** the identical initial project
 before both fresh tasks. Compare the sum of reported/mixed/estimated
 usage separately, count failed requests, and validate the code outcome.
 A zero compact estimate means no qualifying duplicate was removed.
+
+### Brief retry guard for in-stream errors
+
+If a provider sends an HTTP-200 error envelope, the gateway holds an identical
+request for four seconds by default (`API_ERROR_RETRY_COOLDOWN_SEC=4`, set to
+`0` to disable; capped at 60 seconds). The account, model configuration, API
+profile and request payload are scoped together. Only an in-memory digest and
+expiry are kept (at most 1,024 entries per worker). Different tasks, tools,
+model configurations or accounts are unaffected. Downstream streaming vs
+JSON framing does not bypass the guard since both use upstream streaming.
+
+A blocked attempt gets HTTP 429, `Retry-After`, and
+`X-Harness-Error-Code: retry_cooldown`. It contacts no provider and records
+a `retry_blocked` usage row with zero input/output tokens; it does not extend
+the cooldown. The original failed request keeps its reported or estimated
+usage. No provider retry or fallback is performed automatically. Clients
+that ignore Retry-After may show an error until the short cooldown ends:
+wait and retry once rather than repeatedly raising quotas.
+
+Structured error codes/types from a provider's stream are mapped to a fixed
+set of safe diagnostic categories (e.g. rate limit, quota, overload,
+invalid request); unknown or free-text errors retain
+`upstream_stream_error`. The transport status remains HTTP 200, and no
+arbitrary vendor message, prompt, or credential is written to the diagnostic
+log. This is protection against rapid repeated failures, not a fix for
+provider availability or a guarantee of token savings.
