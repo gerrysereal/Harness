@@ -319,6 +319,55 @@ class OpenAICompatibleProvider:
             )
 
 
+# Never persist arbitrary vendor-supplied code/type strings or the message body.
+# A numeric code in a JSON error envelope is not the HTTP transport status.
+_STREAM_ERROR_CODES = {
+    "429": "rate_limit",
+    "rate_limit_exceeded": "rate_limit",
+    "rate_limit_error": "rate_limit",
+    "too_many_requests": "rate_limit",
+    "insufficient_quota": "quota",
+    "quota_exceeded": "quota",
+    "402": "quota",
+    "billing_error": "quota",
+    "400": "invalid_request",
+    "422": "invalid_request",
+    "invalid_request_error": "invalid_request",
+    "invalid_request": "invalid_request",
+    "context_length_exceeded": "context_limit",
+    "401": "auth",
+    "403": "auth",
+    "authentication_error": "auth",
+    "invalid_api_key": "auth",
+    "permission_error": "auth",
+    "404": "model",
+    "model_not_found": "model",
+    "500": "server",
+    "502": "server",
+    "503": "server",
+    "server_error": "server",
+    "internal_error": "server",
+    "overloaded_error": "overloaded",
+    "overloaded": "overloaded",
+    "529": "overloaded",
+    "408": "timeout",
+    "504": "timeout",
+    "timeout": "timeout",
+    "timeout_error": "timeout",
+}
+
+
+def _stream_error_code(err: object) -> str:
+    if isinstance(err, dict):
+        for field in ("code", "type"):
+            value = err.get(field)
+            if type(value) is int or isinstance(value, str):
+                label = _STREAM_ERROR_CODES.get(str(value).strip().lower())
+                if label is not None:
+                    return f"upstream_stream_{label}"
+    return "upstream_stream_error"
+
+
 def _parse_chunk(raw: str) -> list[StreamEvent]:
     try:
         data = json.loads(raw)
@@ -358,7 +407,7 @@ def _parse_chunk(raw: str) -> list[StreamEvent]:
             *usage_events,
             ErrorEvent(
                 message=f"Model upstream error: {msg}",
-                code="upstream_stream_error",
+                code=_stream_error_code(err_obj),
                 upstream_status=200,
             ),
         ]

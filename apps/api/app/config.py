@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     api_max_input_tokens: int = 16_384
     api_max_output_tokens: int = 4096
     api_enforce_estimated_quota: bool = True
+    api_error_retry_cooldown_sec: int = 4
     response_cache_entries: int = 128
     semantic_cache_entries: int = 64
     tool_cache_entries: int = 64

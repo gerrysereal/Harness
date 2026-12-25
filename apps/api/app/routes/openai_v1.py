@@ -21,6 +21,7 @@ from app.capacity.limits import (
     record_usage,
 )
 from app.capacity.queue import model_queue
+from app.capacity.retry_guard import api_retry_guard, request_fingerprint
 from app.chat.agent_context import compact_agent_turns
 from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens
 from app.chat.optimizer import optimize_turns, response_cache, semantic_cache
@@ -464,6 +465,67 @@ async def v1_chat_completions(
                 ),
             )
         max_output = min(max_output, remaining - prompt_est)
+    # The upstream always uses streaming; downstream response format cannot
+    # bypass the brief backoff. Account/model config, profile, body and tool
+    # parameters are included, never retained as plaintext in the guard.
+    retry_seconds = max(0, min(settings.api_error_retry_cooldown_sec, 60))
+    retry_key = ""
+    if retry_seconds:
+        retry_key = request_fingerprint(
+            json.dumps(
+                [namespace, model.id, api_profile, opt_cfg.compress_context],
+                separators=(",", ":"),
+            ),
+            json.dumps(
+                payload.model_dump(mode="json", exclude={"stream", "stream_options"}),
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        remaining_retry = api_retry_guard.remaining(retry_key)
+        if remaining_retry:
+            # A locally suppressed attempt never contacted the provider.
+            await record_usage(
+                db,
+                user_id=user.id,
+                model_id=model.id,
+                tokens_in=0,
+                tokens_out=0,
+                latency_ms=0,
+                status_label="retry_blocked",
+                source="api",
+                usage_kind="rejected",
+                api_profile=api_profile,
+                context_saved_estimate=compact_saved if compact_mode else None,
+                error_code="retry_cooldown",
+                request_id=completion_id,
+                estimated_system_tokens=system_est,
+                estimated_history_tokens=history_est,
+                estimated_tool_tokens=tool_est,
+            )
+            logger.info(
+                "API retry blocked request_id=%s profile=%s wait_seconds=%s",
+                completion_id,
+                api_profile,
+                remaining_retry,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Identical request recently failed upstream. Retry after {remaining_retry}s."
+                ),
+                headers={
+                    "Retry-After": str(remaining_retry),
+                    **error_headers("retry_cooldown"),
+                },
+            )
+
+    def mark_upstream_backoff(code: str) -> None:
+        # Only the observed category of HTTP-200 error envelopes is targeted.
+        # No new retries, no model substitution, no cached error responses.
+        if retry_key and code.startswith("upstream_stream_"):
+            api_retry_guard.mark(retry_key, retry_seconds)
+
     # Do not cache incomplete or lower-budget answers under the full-generation cache key.
     cache_eligible = cache_eligible and max_output == requested_max
     miss_headers = {
@@ -557,6 +619,7 @@ async def v1_chat_completions(
                             else "error"
                         )
                         error_code, upstream_status = ev.code, ev.upstream_status
+                        mark_upstream_backoff(error_code)
                         error_obj = {
                             "error": {
                                 "message": guard_output(ev.message),
@@ -802,6 +865,7 @@ async def v1_chat_completions(
                     else "error"
                 )
                 error_code, upstream_status = ev.code, ev.upstream_status
+                mark_upstream_backoff(error_code)
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=guard_output(ev.message),
