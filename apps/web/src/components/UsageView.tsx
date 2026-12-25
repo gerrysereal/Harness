@@ -194,10 +194,13 @@ export function UsageView() {
                   {r.cache_layer && r.cache_layer !== "none" ? ` · [${r.cache_layer}]` : ""}
                   {" "}· {formatLatencyMs(r.latency_ms)} · {r.status}
                   {r.usage_kind ? ` · ${r.usage_kind}` : " · provenance unknown"}
+                  {(r.tokens_saved ?? 0) > 0
+                    ? ` · ${r.tokens_saved} saved${r.status === "cache_hit" ? "" : " (est.)"}`
+                    : ""}
                 </span>
                 {r.estimated_system_tokens != null && (
                   <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
-                    Est: system {r.estimated_system_tokens} · history {r.estimated_history_tokens ?? 0} · tools {r.estimated_tool_tokens ?? 0}
+                    Est: system {r.estimated_system_tokens} · messages {r.estimated_history_tokens ?? 0} · tool definitions {r.estimated_tool_tokens ?? 0}
                   </span>
                 )}
               </li>
