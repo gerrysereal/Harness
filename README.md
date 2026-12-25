@@ -57,6 +57,7 @@ flowchart LR
 ### 3. Advanced 5-Layer Cache & Hemat Token
 - **Exact Response Cache**: LRU + TTL (`0` token untuk query identik dalam akun dan konfigurasi yang sama).
 - **Lightweight Semantic Cache**: cosine similarity TF-IDF + char 3-gram (`< 2 ms`, 0 beban RAM ML) untuk pertanyaan mirip.
+- **Profil coding API opt-in**: gunakan base URL `/v1/compact` untuk deduplikasi konteks coding yang identik, dengan [panduan Cline dan cara mengukur](docs/CODING_AGENT.md).
 - **Context Summary Cache**: ringkasan history panjang (`conversations.context_summary`) disimpan di PostgreSQL dan dipakai ulang antar-turn.
 - **Provider Prompt Cache Telemetry**: membaca `prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` dari OpenAI/DeepSeek untuk pelaporan KV-cache dan perhitungan biaya diskon.
 - **Tool Result Cache**: cache hasil tool MCP *read-only* (seperti `audit_web_target` dan `validate_sql_schema`).

@@ -1,0 +1,65 @@
+# Profil API untuk coding agent (opsional)
+
+Untuk Cline/OpenCode/Cursor, pilih base URL `https://<host-api>/v1/compact`
+dengan API key Harness dan model ID yang sama. Endpoint models dan chat
+completions tetap kompatibel. Base URL `/v1` yang lama tetap berlaku; berpindah
+kembali ke sana tidak membutuhkan migrasi atau API key baru.
+
+Profil compact menghindari replay response cache (termasuk tool-like text dari
+client lama) dan memproses AI Guard sebelum optimasi. Hanya dua jenis konteks
+besar berulang yang dikurangi, jika pengaturan Compress Context admin aktif:
+- Metadata workspace Cline yang identik dalam blok terminal
+  `<environment_details>`: section visible files, open tabs, file list,
+  dan Git remote URLs. Section berubah atau tidak dikenal tetap utuh.
+- Hasil native tool read-only identik dengan nama tool dan string arguments
+  yang sama: read_file/read_files/list_files/list_code_definition_names/search_files.
+
+Salinan penuh pertama tetap berada dalam permintaan. Salinan berikutnya
+mendapat penanda eksplisit yang menunjuk ke pesan sebelumnya. Tool call ID,
+arguments, definisi tool, kode unik, system prompt, dan pesan lain tidak dipotong.
+Ini opt-in karena model harus memahami referensi ke salinan pertama; bila
+akurasi menurun, kembali ke base URL biasa `/v1`. Tidak ada penyimpanan hasil
+lintas request/user, panggilan summarization tambahan atau dependency baru.
+Tidak semua payload memiliki duplikasi; penghematan dapat nol.
+
+## Cline: kurangi history dari sumber
+
+- Gunakan New Task untuk tujuan yang terpisah, bukan melanjutkan task lama
+  yang tidak terkait.
+- Gunakan context window yang sesuai batas gateway, bukan hanya kapasitas
+  model upstream. Dengan default API_MAX_INPUT_TOKENS=16384 dan
+  API_MAX_OUTPUT_TOKENS=4096, coba client context window 16384 total token
+  dan max output 4096 (atau lebih rendah bila model memiliki batas lebih kecil).
+  Ini saran awal konservatif, bukan batas akurat atau jaminan auto-compaction.
+  Sesuaikan dengan pengaturan server/model yang sebenarnya.
+- Saat tersedia, gunakan Auto-Compact, namun compaction client dapat
+  mengonsumsi satu panggilan model tambahan atau kehilangan konteks lama.
+- Beri scope file/command yang jelas, batasi output terminal menjadi bagian
+  yang diperlukan, dan nonaktifkan MCP/rules tambahan yang tidak relevan bagi
+  pekerjaan. Jangan hapus tool penting hanya demi angka token.
+
+Contoh instruksi task yang ringkas:
+> Selesaikan satu tujuan ini. Baca hanya file/range yang relevan.
+> Jangan ulangi pembacaan file yang sama tanpa perubahan. Jalankan tes lokal
+> yang diperlukan, laporkan ringkas hasilnya. Jika konteks membesar,
+> berhenti di checkpoint: goal, file yang berubah, hasil tes dan langkah berikut.
+
+## Mengukur
+
+Pada respons compact, periksa:
+- X-Harness-Context-Mode: compact atau passthrough bila admin mematikan kompresi
+- X-Harness-Context-Input-Before: estimasi input sebelum pengurangan
+- X-Harness-Estimated-Input: estimasi input yang dikirim
+- X-Harness-Context-Saved-Estimate: selisih estimasi lokal
+
+Kolom `tokens_saved` di Usage merupakan estimasi untuk optimasi konteks,
+bukan pemotongan tagihan provider yang sudah diverifikasi. Laporkan input
+aktual provider, cached tokens, output, request count dan hasil tes fungsional
+untuk fixture coding yang sama sebelum dan sesudah; jangan menyamakan
+response cache atau estimated saves dengan penghematan task nyata.
+History di telemetry lama berarti seluruh pesan non-system, termasuk prompt
+terkini dan hasil tools. Tools berarti definisi schema, bukan jumlah eksekusi.
+
+Pakai satu task dummy baru per profil, dengan model, scope file, konfigurasi
+dan permintaan yang sama. Hentikan perbandingan jika task gagal atau meminta
+langkah yang tidak perlu. Tidak perlu menambah kuota.

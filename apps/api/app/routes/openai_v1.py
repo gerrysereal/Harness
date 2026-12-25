@@ -20,6 +20,7 @@ from app.capacity.limits import (
     record_usage,
 )
 from app.capacity.queue import model_queue
+from app.chat.agent_context import compact_agent_turns
 from app.chat.budget import ChatTurn, count_tokens, count_turn_tokens
 from app.chat.optimizer import optimize_turns, response_cache, semantic_cache
 from app.chat.provider import (
@@ -49,6 +50,7 @@ from app.tools.settings import get_guard_settings, get_optimizer_settings
 router = APIRouter(prefix="/v1", tags=["openai-v1"])
 
 
+@router.get("/compact/models")
 @router.get("/models")
 async def v1_list_models(
     user: User = Depends(get_api_key_user),
@@ -117,6 +119,7 @@ def _prompt_breakdown(
     return system, history, tools
 
 
+@router.post("/compact/chat/completions", response_model=None)
 @router.post("/chat/completions", response_model=None)
 async def v1_chat_completions(
     payload: OpenAIChatRequest,
@@ -152,7 +155,11 @@ async def v1_chat_completions(
     guard_cfg = await get_guard_settings(db)
     opt_cfg = await get_optimizer_settings(db)
     blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
-    raw_turns, _, tokens_saved = _build_turns(payload, model, compress=opt_cfg.compress_context)
+    # The separate URL is explicit opt-in; normal /v1 behavior is unchanged.
+    compact_mode = request.url.path.endswith("/compact/chat/completions")
+    raw_turns, _, tokens_saved = _build_turns(
+        payload, model, compress=opt_cfg.compress_context and not compact_mode
+    )
     turns: list[ChatTurn] = []
     for t in raw_turns:
         if t.role == "user":
@@ -196,6 +203,11 @@ async def v1_chat_completions(
             turns.append(replace(t, content=rep.sanitized_text))
         else:
             turns.append(t)
+    compact_saved = 0
+    # Run Guard on the original messages before replacing any duplicate context.
+    if compact_mode and opt_cfg.compress_context:
+        turns, compact_saved = compact_agent_turns(turns, model.id)
+        tokens_saved += compact_saved
     system_est, history_est, tool_est = _prompt_breakdown(turns, model, payload)
     prompt_est = system_est + history_est + tool_est
     settings = get_settings()
@@ -210,6 +222,7 @@ async def v1_chat_completions(
     single_user_v1 = sum(1 for m in payload.messages if m.role == "user") == 1
     cache_eligible = (
         opt_cfg.response_cache
+        and not compact_mode  # Never replay tool-like text from coding agents.
         and not payload.tools
         and effective_temp <= 0.4
         and not any(t.tool_calls or t.tool_call_id or t.role == "tool" for t in turns)
@@ -436,6 +449,14 @@ async def v1_chat_completions(
         "X-Harness-Tokens-Saved": str(tokens_saved),
         "X-Harness-Model": model.id,
     }
+    if compact_mode:
+        miss_headers.update(
+            {
+                "X-Harness-Context-Mode": "compact" if opt_cfg.compress_context else "passthrough",
+                "X-Harness-Context-Input-Before": str(prompt_est + compact_saved),
+                "X-Harness-Context-Saved-Estimate": str(compact_saved),
+            }
+        )
     if route_dec:
         miss_headers["X-Harness-Route-Tier"] = route_dec.tier
 
@@ -637,6 +658,8 @@ async def v1_chat_completions(
                         t_out = 0
                     if cached_tokens > 0:
                         response_cache.record_provider_cached(cached_tokens)
+                    if compact_saved and status_label == "ok":
+                        response_cache.record_compression_saved(compact_saved)
                     await record_usage(
                         db,
                         user_id=user.id,
@@ -644,7 +667,7 @@ async def v1_chat_completions(
                         tokens_in=tokens_in,
                         tokens_out=t_out,
                         cached_tokens=cached_tokens,
-                        tokens_saved=tokens_saved,
+                        tokens_saved=(0 if compact_mode and status_label != "ok" else tokens_saved),
                         cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
                         cache_layer="provider" if cached_tokens > 0 else "none",
                         latency_ms=int((time.monotonic() - started) * 1000),
@@ -748,6 +771,8 @@ async def v1_chat_completions(
                 t_out = 0
             if cached_tokens > 0:
                 response_cache.record_provider_cached(cached_tokens)
+            if compact_saved and status_label == "ok":
+                response_cache.record_compression_saved(compact_saved)
             await record_usage(
                 db,
                 user_id=user.id,
@@ -755,7 +780,7 @@ async def v1_chat_completions(
                 tokens_in=tokens_in,
                 tokens_out=t_out,
                 cached_tokens=cached_tokens,
-                tokens_saved=tokens_saved,
+                tokens_saved=(0 if compact_mode and status_label != "ok" else tokens_saved),
                 cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
                 cache_layer="provider" if cached_tokens > 0 else "none",
                 latency_ms=int((time.monotonic() - started) * 1000),
