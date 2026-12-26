@@ -145,7 +145,7 @@ recorded cost, which does not prove free inference. Web chat retains its
 existing accumulated-spend limit; the projected request guard covers the
 OpenAI-compatible API only. The existing concurrency protection is per worker;
 keep one API worker for a small VPS/PaaS.
-=======
+
 ### Tool-call diagnostics
 
 Tool calls are assembled from upstream fragments before they are returned to a
@@ -159,3 +159,38 @@ Rejected calls are not emitted or repaired, and their reported provider token
 usage is retained. No automatic retry, model fallback, or provider call is
 added. Diagnostic logs do not include argument values, tool names, or IDs.
 
+
+## Offline coding benchmark (no provider key)
+
+Run the following from `apps/api` with Python 3.12 or later (no extra
+dependencies or provider credentials required for the CLI):
+
+```powershell
+python -m app.evals.compact_benchmark
+python -m app.evals.compact_benchmark --json
+```
+
+This replays identical **synthetic** coding conversation prefixes under the
+standard and compact transformations. Each profile gets the same request
+count, system prompt, tool schemas and task context. Each row sums the local
+input estimate over all requests; JSON also includes each request, peak input
+and unchanged system/tool-schema estimates. Scenarios cover small unique
+tasks, repeated workspace metadata, repeated read-only results, mixed changed
+content and repeated mutating tools or different read arguments. Zero savings
+are expected where no eligible duplicate exists. Structural checks verify the
+original references, preserved tool IDs/arguments and unique/dynamic content,
+and append-only compact prefixes.
+
+The API regression test uses an in-process fixture provider and compares the
+CLI's measurements with real `/v1` and `/v1/compact` headers (both JSON and
+streaming responses). Run it with the existing API dev dependencies:
+
+```powershell
+python -m pytest -q tests/test_compact_benchmark.py
+```
+
+No production calls, real files, keys or provider output are collected. The
+reported values are **local estimates** for synthetic fixtures, not provider
+billing, model comprehension, or a real Cline task comparison. Do not use
+the percentages as a universal performance claim. This benchmark is dev/CI
+only; it adds no endpoint, service or background workload.
