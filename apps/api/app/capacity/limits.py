@@ -2,6 +2,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Decimal
 
 from fastapi import Depends, HTTPException, status
 from sqlalchemy import func, select
@@ -70,6 +71,34 @@ def calculate_cost_usd(
     return round(cost, 8)
 
 
+def estimate_api_cost_usd(
+    model: ModelConfig, prompt_tokens: int, max_output_tokens: int, *, margin_tokens: int = 0
+) -> Decimal | None:
+    """Project a request without assuming a provider cache discount.
+
+    Existing zero rates are ambiguous (unset or truly free). Require positive
+    input and output prices for USD admission; do not guess missing prices.
+    The prompt is still a heuristic, not an invoice or a strict upper bound.
+    """
+    input_rate = Decimal(str(model.price_input_per_1m or 0))
+    output_rate = Decimal(str(model.price_output_per_1m or 0))
+    cached_rate = Decimal(str(model.price_cached_per_1m or 0))
+    if (
+        not all(rate.is_finite() for rate in (input_rate, output_rate, cached_rate))
+        or input_rate <= 0
+        or output_rate <= 0
+        or cached_rate < 0
+    ):
+        return None
+    # Never assume a cache hit. If the configured cached rate is unexpectedly
+    # higher, use that rate for the projection too. Round upward to log precision.
+    cost = (
+        (max(0, prompt_tokens) + max(0, margin_tokens)) * max(input_rate, cached_rate)
+        + max(0, max_output_tokens) * output_rate
+    ) / Decimal(1_000_000)
+    return cost.quantize(Decimal("0.00000001"), rounding=ROUND_CEILING)
+
+
 def effective_user_rpm(user: User) -> int:
     return user.rate_limit_rpm or get_settings().default_user_rpm
 
@@ -115,6 +144,7 @@ async def enforce_user_capacity(
     user: User,
     *,
     check_rate: bool = True,
+    check_cost: bool = True,
 ) -> None:
     if check_rate:
         enforce_user_rate_limit(user)
@@ -125,7 +155,7 @@ async def enforce_user_capacity(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Daily token quota exceeded",
         )
-    if user.daily_cost_limit_usd > 0:
+    if check_cost and user.daily_cost_limit_usd > 0:
         today_cost = await get_today_cost_usd(db, user.id)
         if today_cost >= user.daily_cost_limit_usd:
             raise HTTPException(

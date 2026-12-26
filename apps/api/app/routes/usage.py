@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.capacity.limits import (
@@ -27,6 +27,12 @@ async def get_my_usage(
     today_used = await get_today_tokens_used(db, uid)
     today_cost = await get_today_cost_usd(db, uid)
 
+    # Zero recorded cost can mean missing pricing, a free tier, or rounding.
+    # Do not call it free or try to infer past pricing from the current model.
+    zero_cost_tokens = func.coalesce(
+        func.sum(case((UsageLog.cost_usd == 0, UsageLog.tokens_in + UsageLog.tokens_out), else_=0)),
+        0,
+    )
     grouped = (
         await db.execute(
             select(
@@ -38,6 +44,7 @@ async def get_my_usage(
                 func.coalesce(func.sum(UsageLog.tokens_saved), 0),
                 func.coalesce(func.sum(UsageLog.cost_usd), 0.0),
                 func.coalesce(func.avg(UsageLog.latency_ms), 0),
+                zero_cost_tokens,
             )
             .where(UsageLog.user_id == uid)
             .group_by(UsageLog.model_id)
@@ -53,7 +60,7 @@ async def get_my_usage(
             tokens_out=int(row[3]),
             cached_tokens=int(row[4]),
             tokens_saved=int(row[5]),
-            cost_usd=round(float(row[6]), 6),
+            cost_usd=round(float(row[6]), 8),
             avg_latency_ms=int(round(float(row[7]))),
         )
         for row in grouped
@@ -73,6 +80,7 @@ async def get_my_usage(
                 func.coalesce(func.sum(UsageLog.tokens_saved), 0),
                 func.coalesce(func.sum(UsageLog.cost_usd), 0.0),
                 func.coalesce(func.sum(UsageLog.latency_ms), 0),
+                zero_cost_tokens,
             )
             .where(UsageLog.user_id == uid, UsageLog.created_at >= day_start)
             .group_by(UsageLog.source, UsageLog.model_id, UsageLog.usage_kind)
@@ -82,7 +90,7 @@ async def get_my_usage(
     day_models: dict[str, ModelUsageSummary] = {}
     model_latency: dict[str, int] = {}
     kind_tokens: dict[str, int] = {}
-    for source, model_id, kind, count, tin, tout, cached, saved, cost, latency in today_rows:
+    for source, model_id, kind, count, tin, tout, cached, saved, cost, latency, _zero in today_rows:
         label = kind or "unknown"
         kind_tokens[label] = kind_tokens.get(label, 0) + int(tin) + int(tout)
         src = by_source.setdefault(
@@ -119,7 +127,7 @@ async def get_my_usage(
     return UserUsageSummary(
         today_tokens_used=today_used,
         daily_token_quota=effective_daily_quota(auth.user),
-        today_cost_usd=round(today_cost, 6),
+        today_cost_usd=round(today_cost, 8),
         daily_cost_limit_usd=float(auth.user.daily_cost_limit_usd or 0.0),
         rate_limit_rpm=effective_user_rpm(auth.user),
         total_requests=sum(m.requests for m in by_model),
@@ -127,7 +135,9 @@ async def get_my_usage(
         total_tokens_out=sum(m.tokens_out for m in by_model),
         total_cached_tokens=sum(m.cached_tokens for m in by_model),
         total_tokens_saved=sum(m.tokens_saved for m in by_model),
-        total_cost_usd=round(sum(m.cost_usd for m in by_model), 6),
+        total_cost_usd=round(sum(m.cost_usd for m in by_model), 8),
+        total_zero_cost_tokens=sum(int(row[8]) for row in grouped),
+        today_zero_cost_tokens=sum(int(row[10]) for row in today_rows),
         by_model=by_model,
         recent=[UsageLogOut.model_validate(r) for r in recent_rows],
         today_by_source=sorted(by_source.values(), key=lambda x: x.source),

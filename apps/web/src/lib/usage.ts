@@ -45,6 +45,8 @@ export interface UserUsageSummary {
   total_cached_tokens?: number;
   total_tokens_saved?: number;
   total_cost_usd?: number;
+  total_zero_cost_tokens?: number;
+  today_zero_cost_tokens?: number;
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
   today_by_model?: ModelUsageItem[];
@@ -71,6 +73,7 @@ export function formatLatencyMs(ms: number): string {
 export function formatUsd(amount?: number): string {
   const val = amount ?? 0;
   if (val <= 0) return "$0.00";
+  if (val < 0.0001) return "<$0.0001";
   if (val < 0.01) return `$${val.toFixed(4)}`;
   return `$${val.toFixed(2)}`;
 }

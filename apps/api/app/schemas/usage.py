@@ -61,6 +61,8 @@ class UserUsageSummary(BaseModel):
     total_cached_tokens: int = 0
     total_tokens_saved: int = 0
     total_cost_usd: float = 0.0
+    total_zero_cost_tokens: int = 0
+    today_zero_cost_tokens: int = 0
     by_model: list[ModelUsageSummary]
     recent: list[UsageLogOut]
     today_by_source: list[SourceUsageSummary] = Field(default_factory=list)

@@ -679,6 +679,11 @@ export function AdminView() {
                       />
                     </label>
                   </div>
+                  {((m.price_input_per_1m ?? 0) <= 0 || (m.price_output_per_1m ?? 0) <= 0) && (
+                    <p className="mt-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                      {locale === "id" ? "Harga input/output belum dapat diverifikasi. API dengan limit USD memerlukan kedua harga > 0." : "Input/output pricing is unverified. A USD-limited API requires both prices > 0."}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-3">
                   <button
@@ -737,7 +742,7 @@ export function AdminView() {
                   />
                 </label>
                 <label className="mt-1.5 flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  <span>Limit biaya harian ($, 0 = tanpa batas)</span>
+                  <span>{locale === "id" ? "Limit estimasi USD (0 = token saja)" : "Estimated USD limit (0 = token only)"}</span>
                   <input
                     type="number"
                     step="0.1"
@@ -994,7 +999,7 @@ export function AdminView() {
           </p>
           <div className="grid gap-2 text-xs sm:grid-cols-3">
             <div className="rounded-xl border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-              <span style={{ color: "var(--ink-muted)" }}>Estimasi Total Biaya</span>
+              <span style={{ color: "var(--ink-muted)" }}>{locale === "id" ? "Biaya Tercatat (Estimasi)" : "Recorded Cost (Estimate)"}</span>
               <p className="mt-0.5 font-mono text-sm font-semibold">{formatUsd(usage.total_cost_usd)}</p>
             </div>
             <div className="rounded-xl border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
@@ -1010,6 +1015,9 @@ export function AdminView() {
               </p>
             </div>
           </div>
+          <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
+            {locale === "id" ? "Estimasi berdasarkan harga model yang dikonfigurasi. $0 bukan bukti provider gratis; cocokkan dengan tagihan provider." : "Estimates use configured model rates. $0 is not proof of free provider usage; reconcile against provider invoices."}
+          </p>
           {usage.by_model.length > 0 && (
             <div className="overflow-x-auto text-xs">
               <table className="w-full text-left">

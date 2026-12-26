@@ -4,6 +4,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -16,7 +17,9 @@ from app.capacity.limits import (
     effective_daily_quota,
     enforce_user_capacity,
     enforce_user_rate_limit,
+    estimate_api_cost_usd,
     get_capacity_api_user,
+    get_today_cost_usd,
     get_today_tokens_used,
     record_usage,
 )
@@ -441,7 +444,7 @@ async def v1_chat_completions(
         )
 
     # Cache hits incur no provider tokens. Enforce limits before any upstream call.
-    await enforce_user_capacity(db, user, check_rate=False)
+    await enforce_user_capacity(db, user, check_rate=False, check_cost=False)
     context_available = model.context_limit - settings.context_margin_tokens - prompt_est
     if settings.api_max_input_tokens > 0 and prompt_est > settings.api_max_input_tokens:
         raise HTTPException(
@@ -465,6 +468,65 @@ async def v1_chat_completions(
                 ),
             )
         max_output = min(max_output, remaining - prompt_est)
+    # For priced models, estimate the maximum requested generation before
+    # opening the upstream connection. Missing/zero rates are not proof of
+    # free inference. Token-only accounts (USD limit = 0) still work as before.
+    estimated_cost = estimate_api_cost_usd(
+        model, prompt_est, max_output, margin_tokens=settings.context_margin_tokens
+    )
+    pricing_headers = {
+        "X-Harness-Pricing-Status": "configured" if estimated_cost is not None else "unconfigured"
+    }
+    if estimated_cost is not None:
+        pricing_headers["X-Harness-Estimated-Cost-USD"] = format(estimated_cost, "f")
+    if user.daily_cost_limit_usd > 0:
+        # Usage rows already round cost to 8 decimal places. Avoid binary float
+        # artifacts when comparing the stored sum with the requested budget.
+        spent = Decimal(str(round(await get_today_cost_usd(db, user.id), 8)))
+        cost_remaining = Decimal(str(user.daily_cost_limit_usd)) - spent
+        budget_error: tuple[str, str, int] | None = None
+        if cost_remaining <= 0:
+            budget_error = ("budget_exhausted", "Daily USD budget exhausted", 429)
+        elif estimated_cost is None:
+            budget_error = (
+                "budget_price_unconfigured",
+                "USD budget cannot be checked: configure positive input and output model prices",
+                400,
+            )
+        elif estimated_cost > cost_remaining:
+            budget_error = (
+                "budget_estimate_exceeded",
+                "Estimated request cost exceeds remaining daily USD budget; "
+                "reduce max_tokens or input context, or wait for daily reset",
+                429,
+            )
+        if budget_error is not None:
+            code, detail, http_status = budget_error
+            # This request has not contacted a provider: record zero tokens/cost.
+            await record_usage(
+                db,
+                user_id=user.id,
+                model_id=model.id,
+                tokens_in=0,
+                tokens_out=0,
+                latency_ms=0,
+                status_label="rejected",
+                source="api",
+                usage_kind="rejected",
+                api_profile=api_profile,
+                context_saved_estimate=compact_saved if compact_mode else None,
+                error_code=code,
+                request_id=completion_id,
+                estimated_system_tokens=system_est,
+                estimated_history_tokens=history_est,
+                estimated_tool_tokens=tool_est,
+            )
+            log_failure("rejected", code, None)
+            raise HTTPException(
+                status_code=http_status,
+                detail=detail,
+                headers={**error_headers(code), **pricing_headers},
+            )
     # The upstream always uses streaming; downstream response format cannot
     # bypass the brief backoff. Account/model config, profile, body and tool
     # parameters are included, never retained as plaintext in the guard.
@@ -538,6 +600,7 @@ async def v1_chat_completions(
         "X-Harness-Cache": "MISS",
         "X-Harness-Tokens-Saved": str(tokens_saved),
         "X-Harness-Model": model.id,
+        **pricing_headers,
     }
     if compact_mode:
         miss_headers.update(

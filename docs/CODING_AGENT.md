@@ -113,3 +113,35 @@ invalid request); unknown or free-text errors retain
 arbitrary vendor message, prompt, or credential is written to the diagnostic
 log. This is protection against rapid repeated failures, not a fix for
 provider availability or a guarantee of token savings.
+
+### Estimated USD budget before inference
+
+The admin's per-user daily USD limit is optional (`0` keeps token-only
+admission). Both `/v1` profiles check a positive USD limit **before** contacting
+an upstream provider, after direct response-cache lookup and token/context
+limits. Configure positive input and output prices in USD per million tokens
+for each model; zero input/output rates are ambiguous (unset or genuinely
+free). With a USD limit enabled, missing rates reject the request rather than
+assuming it is free. For free/local or otherwise unpriced models, use the
+existing token quota without a USD limit. No rates are fetched or guessed.
+
+The projection uses estimated input + configured context margin, the final
+allowed output tokens, and the greater of normal and cached input rates (no
+assumed cache discount). It is compared to the remaining recorded daily
+estimate. Cache hits remain zero provider cost. The API rejects requests
+whose projection exceeds the budget instead of silently reducing the output
+further. A cache-miss response includes `X-Harness-Pricing-Status` and, for
+configured prices, `X-Harness-Estimated-Cost-USD`. Rejected requests record
+zero tokens/cost and safe error codes (`budget_exhausted`,
+`budget_price_unconfigured`, `budget_estimate_exceeded`), before any upstream
+call. No new retry or fallback.
+
+This is a preflight **estimate**, not a provider billing guarantee: tokenizer
+counts, reasoning/billing conventions and provider prices can differ. The
+actual reported or conservatively estimated usage is still recorded using
+configured rates; reconcile with provider invoices. Historical zero-cost rows
+are not retroactively repriced. Usage shows the token count in rows with zero
+recorded cost, which does not prove free inference. Web chat retains its
+existing accumulated-spend limit; the projected request guard covers the
+OpenAI-compatible API only. The existing concurrency protection is per worker;
+keep one API worker for a small VPS/PaaS.
