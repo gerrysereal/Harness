@@ -113,3 +113,16 @@ invalid request); unknown or free-text errors retain
 arbitrary vendor message, prompt, or credential is written to the diagnostic
 log. This is protection against rapid repeated failures, not a fix for
 provider availability or a guarantee of token savings.
+
+### Tool-call diagnostics
+
+Tool calls are assembled from upstream fragments before they are returned to a
+client. A complete call must have a unique ID, an available function name, and
+arguments that parse as a JSON object. The original argument string is kept
+unchanged and AI Guard remains fail-closed. The API records a fixed diagnostic:
+`tool_call_incomplete`, `tool_call_duplicate_id`, `tool_call_unavailable`,
+`tool_call_guard_blocked`, `tool_call_invalid_json`, or
+`tool_call_invalid_object`. Older records may still show `invalid_tool_call`.
+Rejected calls are not emitted or repaired, and their reported provider token
+usage is retained. No automatic retry, model fallback, or provider call is
+added. Diagnostic logs do not include argument values, tool names, or IDs.

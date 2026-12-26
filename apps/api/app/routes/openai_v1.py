@@ -53,6 +53,18 @@ router = APIRouter(prefix="/v1", tags=["openai-v1"])
 logger = logging.getLogger(__name__)
 
 
+class ToolCallValidationError(ValueError):
+    """Fixed diagnostic code and message, never reflecting provider content."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _reject_non_json_constant(_value: str) -> Any:
+    raise ValueError("Non-JSON constant")
+
+
 @router.get("/compact/models")
 @router.get("/models")
 async def v1_list_models(
@@ -292,22 +304,48 @@ async def v1_chat_completions(
             call["name"] += ev.name
         call["arguments"] += ev.arguments_delta
 
-    def completed_calls(calls: dict[int, dict[str, str]]) -> list[dict[str, Any]]:
+    def completed_calls(
+        calls: dict[int, dict[str, str]], finish_reason: str
+    ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         allowed_names = {
             tool["function"].get("name")
             for tool in payload.tools or []
             if isinstance(tool.get("function"), dict)
         }
+        seen_ids: set[str] = set()
+        if finish_reason == "tool_calls" and not calls:
+            raise ToolCallValidationError("tool_call_incomplete", "Incomplete upstream tool call")
         for index in sorted(calls):
             call = calls[index]
-            if not call["id"] or not call["name"]:
-                raise ValueError("Incomplete upstream tool call")
+            if not call["id"].strip() or not call["name"].strip():
+                raise ToolCallValidationError(
+                    "tool_call_incomplete", "Incomplete upstream tool call"
+                )
+            if call["id"] in seen_ids:
+                raise ToolCallValidationError(
+                    "tool_call_duplicate_id", "Duplicate upstream tool call ID"
+                )
+            seen_ids.add(call["id"])
             if call["name"] not in allowed_names:
-                raise ValueError("Upstream requested an unavailable tool")
+                raise ToolCallValidationError(
+                    "tool_call_unavailable", "Upstream requested an unavailable tool"
+                )
             if any(guard_output(value) != value for value in call.values()):
                 # Do not silently modify executable arguments.
-                raise ValueError("AI Guard blocked sensitive tool call output")
+                raise ToolCallValidationError(
+                    "tool_call_guard_blocked", "AI Guard blocked sensitive tool call output"
+                )
+            try:
+                arguments = json.loads(call["arguments"], parse_constant=_reject_non_json_constant)
+            except (ValueError, RecursionError):
+                raise ToolCallValidationError(
+                    "tool_call_invalid_json", "Invalid upstream tool call JSON"
+                ) from None
+            if not isinstance(arguments, dict):
+                raise ToolCallValidationError(
+                    "tool_call_invalid_object", "Upstream tool call arguments must be a JSON object"
+                )
             result.append(
                 {
                     "id": call["id"],
@@ -641,10 +679,10 @@ async def v1_chat_completions(
                         if ev.cached_tokens is not None and ev.cached_tokens > 0:
                             cached_tokens = ev.cached_tokens
                 try:
-                    safe_calls = completed_calls(calls)
-                except ValueError as exc:
+                    safe_calls = completed_calls(calls, finish_reason)
+                except ToolCallValidationError as exc:
                     status_label = "error"
-                    error_code = "invalid_tool_call"
+                    error_code = exc.code
                     error_obj = {
                         "error": {
                             "message": str(exc),
@@ -882,10 +920,10 @@ async def v1_chat_completions(
                 if ev.cached_tokens is not None and ev.cached_tokens > 0:
                     cached_tokens = ev.cached_tokens
         try:
-            safe_calls = completed_calls(calls)
-        except ValueError as exc:
+            safe_calls = completed_calls(calls, finish_reason)
+        except ToolCallValidationError as exc:
             status_label = "error"
-            error_code = "invalid_tool_call"
+            error_code = exc.code
             raise HTTPException(
                 status_code=502,
                 detail=str(exc),

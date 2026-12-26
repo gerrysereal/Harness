@@ -212,7 +212,7 @@ export function ChatComposer({
             value={selectedModel}
             onChange={(e) => onSelectModel(e.target.value)}
             disabled={models.length === 0 || streaming}
-            className="rounded-full border px-3 py-1.5 text-xs font-medium outline-none transition"
+            className="rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-medium outline-none transition"
             style={{
               background: "var(--surface-muted)",
               borderColor: "var(--border)",
@@ -248,7 +248,7 @@ export function ChatComposer({
           </select>
 
           <div
-            className="inline-flex items-center rounded-full border p-0.5 text-[11px] font-medium"
+            className="inline-flex items-center rounded-[var(--radius-sm)] border p-0.5 text-[11px] font-medium"
             style={{ background: "var(--surface-muted)", borderColor: "var(--border)" }}
             role="group"
             aria-label="Effort"
@@ -266,10 +266,11 @@ export function ChatComposer({
                 type="button"
                 disabled={streaming}
                 onClick={() => onSelectEffort(lvl)}
-                className="rounded-full px-2.5 py-1 transition disabled:opacity-50"
+                aria-pressed={effort === lvl}
+                className="rounded-[4px] px-2.5 py-1 transition disabled:opacity-50"
                 style={{
-                  background: effort === lvl ? "var(--accent)" : "transparent",
-                  color: effort === lvl ? "var(--accent-ink)" : "var(--ink-muted)",
+                  background: effort === lvl ? "var(--surface)" : "transparent",
+                  color: effort === lvl ? "var(--accent)" : "var(--ink-muted)",
                 }}
               >
                 {label}
@@ -281,8 +282,9 @@ export function ChatComposer({
             type="button"
             disabled={streaming}
             onClick={onToggleAgentMode}
+            aria-pressed={agentMode}
             title="Mode Agent (Plan → Execute → Verify): pecah tugas kompleks menjadi 2-3 langkah terverifikasi"
-            className="rounded-full border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+            className="rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
             style={{
               background: agentMode ? "var(--accent-soft)" : "var(--surface-muted)",
               borderColor: agentMode ? "var(--accent)" : "var(--border)",
@@ -298,7 +300,7 @@ export function ChatComposer({
               onChange={(e) => onSelectKb(e.target.value)}
               disabled={streaming}
               title="Gunakan Knowledge Base (RAG) untuk menjawab dari dokumen tersimpan"
-              className="rounded-full border px-3 py-1.5 text-xs font-medium outline-none transition"
+              className="rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-medium outline-none transition"
               style={{
                 background: selectedKb ? "var(--accent-soft)" : "var(--surface-muted)",
                 borderColor: selectedKb ? "var(--accent)" : "var(--border)",
@@ -316,7 +318,7 @@ export function ChatComposer({
           )}
 
           <label
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-medium transition hover:opacity-80"
             style={{
               background: "var(--surface-muted)",
               borderColor: "var(--border)",
@@ -340,7 +342,7 @@ export function ChatComposer({
             type="button"
             onClick={onStop}
             aria-label={t.stop}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-full transition hover:opacity-90"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-sm)] transition hover:opacity-90"
             style={{ background: "var(--danger)", color: "#fff" }}
           >
             <IconStop className="h-4 w-4" />
@@ -350,7 +352,7 @@ export function ChatComposer({
             type="submit"
             aria-label={t.send}
             disabled={!input.trim() || models.length === 0}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-full transition hover:opacity-90 disabled:opacity-35"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-sm)] transition hover:opacity-90 disabled:opacity-35"
             style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
           >
             <IconArrowUp className="h-4 w-4" />
