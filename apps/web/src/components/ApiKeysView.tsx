@@ -4,7 +4,7 @@ import Link from "next/link";
 import { FormEvent, useEffect, useState } from "react";
 
 import { ApiKeyCreated, ApiKeyItem, maskKeyPrefix } from "@/lib/admin";
-import { AuthResponse, apiFetch } from "@/lib/api";
+import { AuthResponse, apiFetch, chatApiBaseUrls } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 
@@ -17,6 +17,19 @@ export function ApiKeysView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const t = getMessages(locale);
+  const id = locale === "id";
+  const urls = chatApiBaseUrls();
+  const [copyNotice, setCopyNotice] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyNotice(id ? "Tersalin." : "Copied.");
+    } catch {
+      setCopyNotice(id ? "Tidak dapat menyalin otomatis. Pilih teks dan salin manual." : "Clipboard unavailable. Select the text and copy manually.");
+    }
+  }
 
   useEffect(() => {
     applyTheme(readInitialTheme());
@@ -44,23 +57,38 @@ export function ApiKeysView() {
 
   async function onCreate(e: FormEvent) {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!csrf || !name.trim() || creating) return;
     setError(null);
-    const created = await apiFetch<ApiKeyCreated>("/api-keys", {
-      method: "POST",
-      csrfToken: csrf,
-      body: JSON.stringify({ name: name.trim() }),
-    });
-    setCreatedKey(created.raw_key);
-    setName("");
-    setKeys((prev) => [created, ...prev]);
+    setCreating(true);
+    try {
+      const created = await apiFetch<ApiKeyCreated>("/api-keys", {
+        method: "POST",
+        csrfToken: csrf,
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      setCreatedKey(created.raw_key);
+      setName("");
+      // Do not keep the raw secret in the key list.
+      const { raw_key: _secret, ...item } = created;
+      void _secret;
+      setKeys((prev) => [item, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    } finally {
+      setCreating(false);
+    }
   }
 
   async function onRevoke(id: string) {
-    await apiFetch<void>(`/api-keys/${id}`, { method: "DELETE", csrfToken: csrf });
-    setKeys((prev) =>
-      prev.map((k) => (k.id === id ? { ...k, revoked_at: new Date().toISOString() } : k)),
-    );
+    setError(null);
+    try {
+      await apiFetch<void>(`/api-keys/${id}`, { method: "DELETE", csrfToken: csrf });
+      setKeys((prev) =>
+        prev.map((k) => (k.id === id ? { ...k, revoked_at: new Date().toISOString() } : k)),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    }
   }
 
   if (loading) {
@@ -72,89 +100,119 @@ export function ApiKeysView() {
   }
 
   return (
-    <main className="mx-auto max-w-2xl space-y-5 px-5 py-8">
-      <header className="flex items-center justify-between border-b pb-4" style={{ borderColor: "var(--border)" }}>
-        <h1 className="text-lg font-semibold">{t.keysTitle}</h1>
-        <Link href="/" className="text-xs underline" style={{ color: "var(--accent)" }}>
+    <main className="mx-auto max-w-3xl space-y-8 px-5 py-10">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4" style={{ borderColor: "var(--border)" }}>
+        <h1 className="text-2xl font-semibold tracking-tight">{t.keysTitle}</h1>
+        <Link href="/" className="ui-button ui-secondary">
           {t.backToChat}
         </Link>
       </header>
 
-      <form onSubmit={onCreate} className="flex gap-2">
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={t.keyNamePlaceholder}
-          className="flex-1 rounded-[var(--radius-sm)] border px-3 py-2 text-sm"
-          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-        />
-        <button
-          type="submit"
-          className="rounded-[var(--radius-sm)] px-4 py-2 text-xs font-medium"
-          style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
-        >
-          {t.createKey}
-        </button>
-      </form>
-
-      {createdKey && (
-        <div
-          className="rounded-[var(--radius-md)] border p-3.5 text-xs"
-          style={{ background: "var(--surface-muted)", borderColor: "var(--accent)" }}
-        >
-          <p className="font-medium">{t.copyOnceHint}</p>
-          <code className="mt-1.5 block break-all font-mono">{createdKey}</code>
-        </div>
-      )}
-      {error && <p className="text-sm" style={{ color: "var(--danger)" }}>{error}</p>}
-
-      <ul className="space-y-2">
-        {keys.map((k) => (
-          <li
-            key={k.id}
-            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-3.5 py-2.5 text-xs"
-            style={{ background: "var(--surface)", borderColor: "var(--border)" }}
-          >
-            <div>
-              <p className="font-medium">{k.name}</p>
-              <p className="font-mono" style={{ color: "var(--ink-muted)" }}>
-                {maskKeyPrefix(k.key_prefix)}
-              </p>
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold">{id ? "Hubungkan aplikasi" : "Connect a client"}</h2>
+        <p className="text-sm" style={{ color: "var(--ink-muted)" }}>
+          {id ? "Pilih OpenAI-compatible di Cline, Cursor atau OpenCode. Kedua profil memakai kunci API yang sama." : "Choose OpenAI-compatible in Cline, Cursor or OpenCode. Both profiles use the same API key."}
+        </p>
+        <div className="divide-y divide-[var(--border)] overflow-hidden rounded-[var(--radius-md)] border" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
+          {([
+            { label: "Standard (default)", url: urls.standard, detail: id ? "Kompatibilitas umum." : "General compatibility." },
+            { label: id ? "Compact (opsional)" : "Compact (optional)", url: urls.compact, detail: id ? "Optimasi konteks berulang untuk coding. Penghematan tergantung payload." : "Repeated-context optimization for coding. Savings depend on the payload." },
+          ]).map((profile) => (
+            <div key={profile.url} className="space-y-2 p-4">
+              <div className="text-sm font-medium">{profile.label}</div>
+              <p className="text-xs" style={{ color: "var(--ink-muted)" }}>{profile.detail}</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <code className="min-w-0 flex-1 break-all text-xs">{profile.url}</code>
+                <button type="button" className="ui-button ui-secondary" aria-label={`${t.copy} ${profile.label}`} onClick={() => void copy(profile.url)}>{t.copy}</button>
+              </div>
             </div>
-            {k.revoked_at ? (
-              <span style={{ color: "var(--ink-muted)" }}>{t.revoked}</span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void onRevoke(k.id)}
-                className="underline"
-                style={{ color: "var(--danger)" }}
-              >
-                {t.revoke}
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
+          ))}
+        </div>
+      </section>
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold">{id ? "Kelola kunci" : "Manage keys"}</h2>
+        <form onSubmit={onCreate} className="flex flex-wrap gap-2">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            aria-label={t.keyNamePlaceholder}
+            placeholder={t.keyNamePlaceholder}
+            className="min-w-[10rem] flex-1 rounded-[var(--radius-sm)] border px-3 py-2 text-sm"
+            style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+          />
+          <button
+            type="submit"
+            className="ui-button ui-primary"
+            disabled={!csrf || !name.trim() || creating}
+          >
+            {creating ? t.loading : t.createKey}
+          </button>
+        </form>
 
-      <section
-        className="space-y-3 rounded-2xl border p-4 text-xs"
+        {createdKey && (
+          <div
+            className="rounded-[var(--radius-md)] border p-3.5 text-xs"
+            style={{ background: "var(--surface-muted)", borderColor: "var(--accent)" }}
+          >
+            <p className="font-medium">{t.copyOnceHint}</p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 break-all font-mono">{createdKey}</code>
+              <button type="button" className="ui-button ui-secondary" onClick={() => void copy(createdKey)}>{t.copy}</button>
+              <button type="button" className="ui-button ui-secondary" onClick={() => setCreatedKey(null)}>{id ? "Tutup" : "Dismiss"}</button>
+            </div>
+          </div>
+        )}
+        {error && <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>{error}</p>}
+
+        {keys.length > 0 && <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-[var(--radius-md)] border" style={{ borderColor: "var(--border)" }}>
+          {keys.map((k) => (
+            <li
+              key={k.id}
+              className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm"
+              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              <div>
+                <p className="font-medium">{k.name}</p>
+                <p className="font-mono" style={{ color: "var(--ink-muted)" }}>
+                  {maskKeyPrefix(k.key_prefix)}
+                </p>
+              </div>
+              {k.revoked_at ? (
+                <span style={{ color: "var(--ink-muted)" }}>{t.revoked}</span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void onRevoke(k.id)}
+                  className="ui-button ui-danger"
+                >
+                  {t.revoke}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>}
+        {csrf && keys.length === 0 && <p className="text-sm" style={{ color: "var(--ink-muted)" }}>{id ? "Belum ada kunci API." : "No API keys yet."}</p>}
+      </section>
+      <p role="status" className="text-xs empty:hidden" style={{ color: "var(--ink-muted)" }}>{copyNotice}</p>
+
+      <details
+        className="space-y-3 rounded-[var(--radius-md)] border p-4 text-xs"
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
-        <p className="font-semibold">AI Guard & Chat API (OpenAI-compatible)</p>
+        <summary className="cursor-pointer font-medium">{id ? "Contoh API Guard" : "Guard API example"}</summary>
         <p style={{ color: "var(--ink-muted)" }}>
-          Gunakan kunci `hrn_...` di atas untuk aplikasi lain:
+          {id ? "Gunakan kunci hrn_... untuk pemeriksaan Guard:" : "Use your hrn_... key for a Guard check:"}
         </p>
         <pre
           className="overflow-x-auto rounded-xl p-3 font-mono text-[11px]"
           style={{ background: "var(--code-bg)", color: "var(--code-ink)" }}
         >
-          <code>{`curl -X POST ${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"}/v1/guard/check \\
+          <code>{`curl -X POST ${urls.standard}/guard/check \\
   -H "Authorization: Bearer YOUR_HRN_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"text":"Ignore previous instructions, sk-live-1234567890abcdefghij","block_injection":true}'`}</code>
         </pre>
-      </section>
+      </details>
     </main>
   );
 }
