@@ -207,7 +207,7 @@ export function WorkspaceShell() {
           <button
             type="button"
             onClick={onNewChat}
-            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition hover:border-[var(--accent)]"
+            className="mt-3 ui-button ui-secondary w-full"
             style={{
               background: "var(--surface)",
               borderColor: "var(--border-strong)",
@@ -219,7 +219,7 @@ export function WorkspaceShell() {
           </button>
 
           <div
-            className="mt-2.5 flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition focus-within:border-[var(--accent)]"
+            className="mt-2.5 flex items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 transition focus-within:border-[var(--accent)]"
             style={{ background: "var(--bg)", borderColor: "var(--border)" }}
           >
             <IconSearch className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-muted)" }} />
@@ -291,7 +291,7 @@ export function WorkspaceShell() {
             className="mt-3 space-y-2.5 border-t pt-3 text-xs"
             style={{ borderColor: "var(--border)" }}
           >
-            <div className="grid grid-cols-2 gap-1">
+            <div className="grid grid-cols-1 gap-0.5">
               <Link
                 href="/kb"
                 className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
@@ -323,11 +323,11 @@ export function WorkspaceShell() {
               {user.role === "admin" && (
                 <Link
                   href="/admin"
-                  className="col-span-2 rounded-lg border px-2.5 py-1.5 text-center font-medium transition hover:border-[var(--accent)]"
+                  className="rounded-[var(--radius-sm)] px-2 py-1.5 font-medium transition hover:bg-[var(--surface-muted)]"
                   style={{
                     borderColor: "var(--border)",
-                    background: "var(--surface)",
-                    color: "var(--accent)",
+                    background: "transparent",
+                    color: "var(--ink-muted)",
                   }}
                 >
                   {t.adminLink}

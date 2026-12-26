@@ -20,7 +20,12 @@ export interface ConversationItem {
   updated_at: string;
 }
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
+
+export function chatApiBaseUrls(base = API_BASE): { standard: string; compact: string } {
+  const root = base.replace(/\/+$/, "");
+  return { standard: `${root}/v1`, compact: `${root}/v1/compact` };
+}
 
 export function readCsrfCookie(cookieString?: string): string {
   const source =

@@ -347,7 +347,7 @@ export function ChatPanel({
   return (
     <div className="flex h-full flex-col">
       <header
-        className="flex h-13 shrink-0 items-center justify-between gap-3 border-b px-4"
+        className="flex min-h-13 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b px-4 py-2"
         style={{ borderColor: "var(--border)" }}
       >
         <div className="flex min-w-0 items-center gap-2.5">
@@ -363,10 +363,10 @@ export function ChatPanel({
           <span className="truncate text-sm font-medium">{convTitle}</span>
         </div>
         {meta && (
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono">
             {meta.routed_tier && (
               <span
-                className="rounded-full border px-2 py-0.5 font-medium"
+                className="rounded-[4px] px-1 py-0.5 font-medium"
                 style={{
                   background: "var(--accent-soft)",
                   borderColor: "var(--accent)",
@@ -379,7 +379,7 @@ export function ChatPanel({
             )}
             {meta.fallback_from && (
               <span
-                className="rounded-full border px-2 py-0.5"
+                className="rounded-[4px] px-1 py-0.5"
                 style={{
                   background: "var(--surface-muted)",
                   borderColor: "var(--border)",
@@ -392,7 +392,7 @@ export function ChatPanel({
             )}
             {meta.cache_hit && (
               <span
-                className="rounded-full border px-2 py-0.5 font-semibold"
+                className="rounded-[4px] px-1 py-0.5 font-semibold"
                 style={{
                   background: "var(--accent-soft)",
                   borderColor: "var(--accent)",
@@ -404,7 +404,7 @@ export function ChatPanel({
             )}
             {(meta.cached_tokens ?? 0) > 0 && (
               <span
-                className="rounded-full border px-2 py-0.5"
+                className="rounded-[4px] px-1 py-0.5"
                 style={{
                   background: "var(--surface-muted)",
                   borderColor: "var(--border)",
@@ -417,7 +417,7 @@ export function ChatPanel({
             )}
             {(meta.tokens_saved ?? 0) > 0 && (
               <span
-                className="rounded-full border px-2 py-0.5"
+                className="rounded-[4px] px-1 py-0.5"
                 style={{
                   background: "var(--surface-muted)",
                   borderColor: "var(--border)",
@@ -429,14 +429,14 @@ export function ChatPanel({
             )}
             {(meta.cost_usd ?? 0) > 0 && (
               <span
-                className="rounded-full px-2 py-0.5"
+                className="rounded-[4px] px-1 py-0.5"
                 style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
               >
                 ${(meta.cost_usd ?? 0) < 0.01 ? (meta.cost_usd ?? 0).toFixed(4) : (meta.cost_usd ?? 0).toFixed(2)}
               </span>
             )}
             <span
-              className="rounded-full px-2.5 py-0.5"
+              className="rounded-[4px] px-1 py-0.5"
               style={{ background: "var(--surface-muted)", color: "var(--ink-muted)" }}
             >
               {meta.prompt_tokens} / {meta.budget_tokens} tok
@@ -466,14 +466,14 @@ export function ChatPanel({
               </p>
             </div>
             {composerNode}
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="flex flex-col gap-1">
               {[t.starter1, t.starter2, t.starter3].map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
                   disabled={models.length === 0}
                   onClick={() => sendText(prompt)}
-                  className="group flex flex-col justify-between gap-2 rounded-xl border p-3.5 text-left text-xs leading-relaxed transition hover:border-[var(--accent)] hover:bg-[var(--surface-muted)] disabled:opacity-45"
+                  className="group flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-3 py-2 text-left text-sm leading-relaxed transition hover:border-[var(--accent)] disabled:opacity-45"
                   style={{
                     background: "var(--surface)",
                     borderColor: "var(--border)",

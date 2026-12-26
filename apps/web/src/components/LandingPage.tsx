@@ -123,8 +123,8 @@ export function LandingPage({
   return (
     <div className="min-h-dvh flex flex-col" style={{ background: "var(--bg)", color: "var(--ink)" }}>
       <header
-        className="sticky top-0 z-20 border-b backdrop-blur-sm"
-        style={{ borderColor: "var(--border)", background: "color-mix(in srgb, var(--bg) 88%, transparent)" }}
+        className="sticky top-0 z-20 border-b"
+        style={{ borderColor: "var(--border)", background: "var(--bg)" }}
       >
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5">
           <Link href="/" className="flex items-center gap-2.5">
@@ -173,14 +173,14 @@ export function LandingPage({
 
             <Link
               href="/login"
-              className="rounded-lg px-3 py-1.5 text-xs font-medium transition hover:bg-[var(--surface-muted)]"
+              className="ui-button ui-secondary"
               style={{ color: "var(--ink)" }}
             >
               {t.loginSubmit}
             </Link>
             <Link
               href="/signup"
-              className="rounded-lg px-3.5 py-1.5 text-xs font-medium transition hover:opacity-90"
+              className="ui-button ui-primary"
               style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
             >
               {t.signupSubmit}
@@ -222,14 +222,14 @@ export function LandingPage({
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <Link
                   href="/signup"
-                  className="inline-flex items-center justify-center rounded-xl px-5 py-2.5 text-sm font-medium transition hover:opacity-90"
+                  className="ui-button ui-primary"
                   style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
                 >
                   {isId ? "Buat akun gratis" : "Create account"}
                 </Link>
                 <Link
                   href="/login"
-                  className="inline-flex items-center justify-center rounded-xl border px-5 py-2.5 text-sm font-medium transition hover:bg-[var(--surface-muted)]"
+                  className="ui-button ui-secondary"
                   style={{ borderColor: "var(--border-strong)", color: "var(--ink)" }}
                 >
                   {isId ? "Masuk ke ruang kerja" : "Sign in to workspace"}
@@ -250,18 +250,18 @@ export function LandingPage({
 
             <div className="lg:col-span-6">
               <div
-                className="overflow-hidden rounded-2xl border"
+                className="overflow-hidden rounded-[var(--radius-md)] border"
                 style={{
                   background: "var(--surface)",
                   borderColor: "var(--border-strong)",
-                  boxShadow: "var(--shadow-composer)",
+
                 }}
               >
                 <div
                   className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 font-mono text-[11px]"
                   style={{ background: "var(--sidebar)", borderColor: "var(--border)" }}
                 >
-                  <span style={{ color: "var(--ink)" }}>audit-postgres-api.chat</span>
+                  <span style={{ color: "var(--ink)" }}>{isId ? "Contoh ruang kerja" : "Example workspace"}</span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className="rounded border px-1.5 py-0.5"
@@ -273,7 +273,7 @@ export function LandingPage({
                       className="rounded border px-1.5 py-0.5"
                       style={{ borderColor: "var(--border)", color: "var(--ok)" }}
                     >
-                      Hemat 1.040 tok
+                      {isId ? "Contoh · bukan data live" : "Illustrative · not live data"}
                     </span>
                   </div>
                 </div>
@@ -345,8 +345,8 @@ SELECT id, total_usd, status
                       className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 font-mono text-[10px]"
                       style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
                     >
-                      <span>KV-Cache 820 tok · 184 tok out · $0.0004</span>
-                      <span>Effort: Med · Eval Score 96%</span>
+                      <span>{isId ? "Contoh telemetri penggunaan" : "Illustrative usage telemetry"}</span>
+                      <span>Effort: Med</span>
                     </div>
                   </div>
                 </div>
@@ -374,7 +374,7 @@ SELECT id, total_usd, status
             </div>
 
             <div
-              className="grid gap-px overflow-hidden rounded-2xl border sm:grid-cols-2 lg:grid-cols-3"
+              className="grid gap-px overflow-hidden rounded-[var(--radius-md)] border sm:grid-cols-2 lg:grid-cols-3"
               style={{ background: "var(--border)", borderColor: "var(--border)" }}
             >
               {items.map((item) => (
