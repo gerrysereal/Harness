@@ -91,7 +91,7 @@ export function UsageView() {
           {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total historis: {data.total_requests} req · Reset 00:00 UTC
           {(data.daily_cost_limit_usd ?? 0) > 0 && (
             <>
-              {" "}· Budget hari ini: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
+              {" "}· {locale === "id" ? "Budget tercatat hari ini" : "Recorded daily budget"}: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
             </>
           )}
         </p>
@@ -114,7 +114,7 @@ export function UsageView() {
         )}
         <div className="mt-3 grid gap-2 sm:grid-cols-3 text-xs">
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Estimasi Biaya Total</span>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{locale === "id" ? "Biaya Tercatat (Estimasi)" : "Recorded Cost (Estimate)"}</span>
             <p className="mt-0.5 font-mono font-semibold">{formatUsd(data.total_cost_usd)}</p>
           </div>
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
@@ -130,6 +130,15 @@ export function UsageView() {
             </p>
           </div>
         </div>
+        <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+          {locale === "id" ? "Biaya dihitung dari harga model yang dikonfigurasi, bukan tagihan provider. $0 tidak selalu berarti gratis." : "Costs use configured model rates, not provider invoices. $0 does not necessarily mean free."}
+          {(data.today_zero_cost_tokens ?? 0) > 0 && (
+            <> {locale === "id" ? "Token dengan biaya tercatat $0 hari ini" : "Tokens with $0 recorded cost today"}: <span className="font-mono">{data.today_zero_cost_tokens?.toLocaleString()}</span>.</>
+          )}
+          {(data.total_zero_cost_tokens ?? 0) > 0 && (
+            <> {locale === "id" ? "Historis" : "All time"}: <span className="font-mono">{data.total_zero_cost_tokens?.toLocaleString()}</span>.</>
+          )}
+        </p>
       </section>
 
       <section
