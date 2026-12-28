@@ -2,6 +2,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,11 @@ class Settings(BaseSettings):
     app_secret_key: str = "dev-only-change-in-production"
     model_key_encryption_key: str = ""
     database_url: str = "postgresql+asyncpg://harness:harness_dev_password@db:5432/harness"
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=2, ge=0, le=50)
+    db_pool_timeout_sec: float = Field(default=5.0, ge=0.1, le=60.0)
+    db_connect_timeout_sec: float = Field(default=5.0, ge=0.1, le=60.0)
+    db_readiness_timeout_sec: float = Field(default=2.0, ge=0.1, le=10.0)
     cors_origins: str = "http://localhost:3000"
     session_cookie_name: str = "harness_session"
     csrf_cookie_name: str = "harness_csrf"
