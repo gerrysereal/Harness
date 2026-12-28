@@ -99,7 +99,7 @@ flowchart LR
 3. **Tahan Gangguan Upstream & Minim Antrean** — Circuit breaker otomatis melewati model yang sering error/timeout, *busy-queue spillover* mengalihkan user saat model lokal penuh, dan keepalive SSE 5 detik mencegah koneksi putus diam-diam di reverse proxy.
 4. **Desain Keamanan & Privasi Ketat** — Enkripsi API key (Fernet), sesi cookie `HttpOnly` + CSRF, *zero-IDOR* di seluruh resource user (chat, file, BYOK, KB), anti-SSRF pada semua URL pengguna, tidak ada eksekusi shell/kode di aplikasi inti, dan log insiden AI Guard tanpa pernah menyimpan teks mentah.
 5. **Fleksibel untuk Tim Maupun Pribadi** — Bisa menggabungkan LLM lokal gratis (Ollama) dan API cloud dalam satu UI, mendukung BYOK per user, sekaligus berperan sebagai gateway OpenAI `/v1` untuk IDE/CLI (*vibe coding*).
-6. **Teruji & Siap Produksi** — Migrasi Alembic linear otomatis (`0001`–`0012`), healthcheck `/healthz` & `/readyz`, header keamanan ketat (`HSTS`, `CSP`, `COOP`, `CORP`), serta **46 backend test + 12 frontend test** + strict `mypy`/`ruff`/`eslint`/`tsc`.
+6. **Teruji & Self-hosted** — Migrasi Alembic otomatis, liveness `/healthz`, readiness database `/readyz`, header keamanan, serta pengujian dan lint/typecheck di [CI](https://github.com/gerrysereal/Harness/actions). Lihat [panduan deployment](docs/DEPLOYMENT.md) untuk validasi lingkungan produksi.
 
 ### Kekurangan & Batasan
 1. **Cache, Circuit Breaker & Rate Limiter Bersifat *In-Process*** — Exact cache, semantic cache, tool cache, antrean model, status kesehatan model, dan cooldown AI Guard disimpan di memori proses API. Saat container restart nilainya ter-reset, dan untuk deployment *multi-replica* diperlukan migrasi ke Redis.
@@ -148,6 +148,9 @@ pnpm --filter @harness/web dev
 | :--- | :--- | :--- |
 | `APP_ENV` | API | `development` atau `production` (mode produksi memaksa validasi secret & auto-migrate Alembic) |
 | `DATABASE_URL` | API | Connection string PostgreSQL (`postgresql+asyncpg://...` atau `postgresql://...`) |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | API | 5 / 2, maksimum 7 koneksi runtime per worker |
+| `DB_POOL_TIMEOUT_SEC` / `DB_CONNECT_TIMEOUT_SEC` | API | 5 / 5 detik untuk antrean pool dan koneksi PostgreSQL |
+| `DB_READINESS_TIMEOUT_SEC` | API | 2 detik deadline pemeriksaan database |
 | `APP_SECRET_KEY` | API | Minimal 24 karakter acak untuk penandatanganan sesi |
 | `MODEL_KEY_ENCRYPTION_KEY` | API | Kunci Fernet (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`) |
 | `ADMIN_BOOTSTRAP_TOKEN` | API | Token bootstrap production acak minimal 32 karakter, kosongkan setelah admin pertama dibuat |

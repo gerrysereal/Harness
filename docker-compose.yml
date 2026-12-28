@@ -19,6 +19,8 @@ services:
   api:
     build:
       context: ./apps/api
+      args:
+        BUILD_REVISION: ${BUILD_REVISION:-unknown}
     restart: unless-stopped
     env_file:
       - path: .env
