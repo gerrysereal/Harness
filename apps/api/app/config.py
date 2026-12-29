@@ -2,7 +2,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     web_search_url: str = "https://html.duckduckgo.com/html/"
     provider_sync_interval_sec: int = 300
     auto_migrate: bool = False
+    qa_runner_token: SecretStr = SecretStr("")
+    qa_runner_projects: str = ""
 
     @property
     def async_database_url(self) -> str:

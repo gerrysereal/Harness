@@ -6,6 +6,7 @@ import { apiFetch, AuthResponse } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 import { formatUtcTimestamp } from "@/lib/usage";
+import { QaRunnerPanel } from "./QaRunnerPanel";
 import {
   artifactUrl, fetchQaRun, MAX_EVIDENCE_BYTES, parseQaEvidence, QA_REPOSITORY,
   QaEvidence, QaRun, QaScope, runUrl,
@@ -200,6 +201,7 @@ export function QaView() {
       <p>{id ? "Refresh berhasil terakhir" : "Last successful refresh"}: {formatUtcTimestamp(last, locale)}</p>
       {error && <p role="alert" style={{ color: "var(--danger)" }}>{id ? "Refresh gagal; data bisa kedaluwarsa." : "Refresh failed; data may be stale."} ({error})</p>}
     </div>
+    <QaRunnerPanel refresh={refresh} locale={locale} />
     {run ? <>
       <label className="block rounded-lg border p-3 text-xs space-y-2" style={panel}>
         <span className="block font-medium">{id ? "Impor bukti QA (JSON)" : "Import QA evidence (JSON)"}</span>
