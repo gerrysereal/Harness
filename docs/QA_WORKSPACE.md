@@ -64,3 +64,44 @@ read-only QA Workspace page with revision/run provenance. Any future
 execution service should be separate, scoped to authorized test environments,
 resource bounded, and never receive production provider keys. CI evidence
 does not prove a production deployment, complete security or a CVE.
+
+## QA dashboard (Phase 2)
+
+Administrators can open **QA Workspace** (`/qa`) from the chat sidebar.
+It automatically loads the newest CI **main push** through GitHub's public
+read-only REST API, including a queued, failed or cancelled run instead of
+looking for the last successful run. The page then reads the run's exact
+attempt jobs and run-level artifact metadata. There is no polling; Refresh
+does another bounded request, and failed refreshes visibly leave the previous
+snapshot stale. GitHub may rate-limit unauthenticated requests.
+
+The default public repository is `gerrysereal/Harness`. To operate a public
+fork, set the frontend **build-time** variable
+`NEXT_PUBLIC_QA_REPOSITORY=owner/repo` (Docker build argument supported).
+Rebuild only the frontend. This variant uses the repository's `ci.yml`
+workflow, main branch and push events. Private repositories are not supported
+by this anonymous client. The requests come directly from the admin's
+browser, without Harness cookies, API keys, a GitHub PAT, or a backend proxy.
+No service, database, runner, or provider calls are added.
+
+### View detailed reports
+
+1. Open the latest run's API/Web artifact links (GitHub sign-in can be
+   required for download), extract the archives.
+2. Select their `qa-report.json` files in the QA Workspace. Up to two files
+   (128 KiB each) are accepted. The JSON is validated against schema v1, the
+   selected run ID and tested revision; unknown or inconsistent data is
+   rejected. The browser keeps the imported aggregates only in memory;
+   nothing is sent to the Harness API, GitHub, or persistent storage.
+3. Read the actual pass/fail/error/skip counts and the compact benchmark
+   estimates. Do not confuse the separately fetched GitHub job outcome with
+   locally imported report status. Matching run and revision does not prove
+   authenticity or a specific run attempt; artifacts are run-level and
+   ambiguous duplicates are not selected. Refresh clears imported reports.
+
+GitHub artifacts require authenticated download in some cases: this page
+does not invent counts from metadata or silently use a personal token.
+Unimported data is explicitly unavailable. For future automated report
+ingestion, first define a trusted authenticated read-only or signed evidence
+channel. This phase does not execute arbitrary commands or test targets from
+the dashboard.
