@@ -194,3 +194,31 @@ reported values are **local estimates** for synthetic fixtures, not provider
 billing, model comprehension, or a real Cline task comparison. Do not use
 the percentages as a universal performance claim. This benchmark is dev/CI
 only; it adds no endpoint, service or background workload.
+
+
+## Reading the Usage dashboard
+
+The quota window is the server's UTC day (00:00 UTC to the next 00:00 UTC;
+07:00 WIB for Jakarta). Refresh manually after the reset; no background
+polling. Recent history contains the latest 30 recorded rows across days,
+with UTC timestamps. The daily API profile summary aggregates **all** recorded
+rows for the signed-in account, even when history is truncated. Standard,
+Compact, Passthrough and unknown/legacy profiles remain distinct; web usage is
+included in the quota but not the API profile table.
+
+Outcome tokens are the recorded input plus output for each status, including
+errors with reported or estimated usage even on upstream HTTP 200. A local
+budget rejection, an upstream HTTP rejection, an ambiguous rejection and a
+retry cooldown are distinguished only from recorded evidence. Some early
+rejections do not produce a usage row, so this is not an access log or count
+of provider calls. Zero recorded tokens do not prove zero provider charges.
+Mixed provenance means partial provider reporting; it is not possible to split
+those row totals into exact reported and estimated subtotals.
+
+Provider cached input is already included in input tokens. Cache-hit saved
+estimates and local compact estimates are shown separately (not additive);
+compact estimates on non-successful attempts may include local preflight
+blocks. They are not provider-billed savings. Costs use configured model
+prices. The account download includes personal messages and file metadata as
+well as usage; for incident diagnosis, use only the affected recent row.
+This is a read-only dashboard change with no new logs, migration or AI calls.

@@ -4,10 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { AuthResponse, apiFetch } from "@/lib/api";
+import { ApiError, AuthResponse, apiFetch } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
-import { UserUsageSummary, formatLatencyMs, formatUsd, quotaPercent } from "@/lib/usage";
+import { UserUsageSummary, formatLatencyMs, formatUsd, formatUtcTimestamp, quotaPercent } from "@/lib/usage";
+
+import { UsageProfileBreakdown } from "./UsageProfileBreakdown";
 
 export function UsageView() {
   const router = useRouter();
@@ -15,6 +17,9 @@ export function UsageView() {
   const [csrf, setCsrf] = useState("");
   const [locale, setLocale] = useState<Locale>("id");
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshed, setLastRefreshed] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
   const t = getMessages(locale);
 
@@ -25,22 +30,33 @@ export function UsageView() {
       try {
         const [me, summary] = await Promise.all([
           apiFetch<AuthResponse>("/auth/me"),
-          apiFetch<UserUsageSummary>("/usage/me"),
+          apiFetch<UserUsageSummary>("/usage/me", { cache: "no-store" }),
         ]);
         if (!active) return;
         setCsrf(me.csrf_token);
         setLocale(me.user.locale);
         setData(summary);
+        setLastRefreshed(new Date().toISOString());
+        setError(null);
       } catch (err) {
-        if (active) setError(err instanceof Error ? err.message : "Error");
+        if (active) {
+          setError(err instanceof Error ? err.message : "Error");
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            setData(null);
+            setCsrf("");
+          }
+        }
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshKey]);
 
   if (loading) {
     return (
@@ -50,7 +66,7 @@ export function UsageView() {
     );
   }
 
-  if (error || !data) {
+  if (!data) {
     return (
       <main className="mx-auto max-w-3xl p-6 text-sm">
         <p style={{ color: "var(--danger)" }}>{error ?? "Unauthorized"}</p>
@@ -61,6 +77,11 @@ export function UsageView() {
     );
   }
 
+  const id = locale === "id";
+  const refresh = () => {
+    setRefreshing(true);
+    setRefreshKey((key) => key + 1);
+  };
   const pct = quotaPercent(data.today_tokens_used, data.daily_token_quota);
   const models = data.today_by_model ?? data.by_model;
   const hasToday = data.today_by_model !== undefined;
@@ -69,10 +90,22 @@ export function UsageView() {
     <main className="mx-auto max-w-3xl space-y-6 px-5 py-8">
       <header className="flex items-center justify-between border-b pb-4" style={{ borderColor: "var(--border)" }}>
         <h1 className="text-lg font-semibold">{t.usageTitle}</h1>
-        <Link href="/" className="text-xs underline" style={{ color: "var(--accent)" }}>
-          {t.backToChat}
-        </Link>
+        <div className="flex items-center gap-3">
+          <button type="button" disabled={refreshing} onClick={refresh}
+            className="rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+            style={{ borderColor: "var(--border)", color: "var(--accent)" }}>
+            {refreshing ? (id ? "Memuat…" : "Refreshing…") : "Refresh"}
+          </button>
+          <Link href="/" className="text-xs underline" style={{ color: "var(--accent)" }}>
+            {t.backToChat}
+          </Link>
+        </div>
       </header>
+      <div className="space-y-1 text-xs" style={{ color: "var(--ink-muted)" }}>
+        <p>{id ? "Periode kuota" : "Quota window"}: {formatUtcTimestamp(data.quota_window_start, locale)} – {formatUtcTimestamp(data.quota_window_end, locale)}</p>
+        <p>{id ? "Refresh terakhir berhasil" : "Last successful refresh"}: {formatUtcTimestamp(lastRefreshed, locale)}{data.as_of && <> · {id ? "Snapshot server" : "Server snapshot"}: {formatUtcTimestamp(data.as_of, locale)}</>}</p>
+        {error && <p role="alert" style={{ color: "var(--danger)" }}>{id ? "Refresh gagal; data sebelumnya masih ditampilkan." : "Refresh failed; previous data is still displayed."}</p>}
+      </div>
 
       <section
         className="rounded-[var(--radius-md)] border p-4"
@@ -88,7 +121,7 @@ export function UsageView() {
           <div className="h-full" style={{ width: `${pct}%`, background: "var(--accent)" }} />
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
-          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · Total historis: {data.total_requests} req · Reset 00:00 UTC
+          {t.rateLimitLabel}: {data.rate_limit_rpm} req/min · {id ? "Historis tercatat" : "All-time recorded"}: {data.total_requests} req · Reset 00:00 UTC
           {(data.daily_cost_limit_usd ?? 0) > 0 && (
             <>
               {" "}· {locale === "id" ? "Budget tercatat hari ini" : "Recorded daily budget"}: {formatUsd(data.today_cost_usd)} / {formatUsd(data.daily_cost_limit_usd)}
@@ -99,7 +132,7 @@ export function UsageView() {
           <div className="mt-3 grid gap-2 sm:grid-cols-2 text-xs">
             {data.today_by_source.map((source) => (
               <div key={source.source} className="rounded-lg border px-3 py-2">
-                <span className="font-medium">{source.source.toUpperCase()} · hari ini</span>
+                <span className="font-medium">{source.source.toUpperCase()} · {id ? "periode ini" : "this period"}</span>
                 <p className="mt-1 font-mono">{(source.tokens_in + source.tokens_out).toLocaleString()} tok · {source.requests} req</p>
                 <p style={{ color: "var(--ink-muted)" }}>{source.tokens_in.toLocaleString()} in / {source.tokens_out.toLocaleString()} out · {source.cached_tokens.toLocaleString()} cached</p>
               </div>
@@ -108,7 +141,7 @@ export function UsageView() {
         )}
         {data.today_usage_kind_tokens && (
           <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
-            Provenance hari ini: {Object.entries(data.today_usage_kind_tokens).map(([kind, tokens]) =>
+            {id ? "Asal token periode ini" : "Token provenance this period"}: {Object.entries(data.today_usage_kind_tokens).map(([kind, tokens]) =>
               `${kind}: ${tokens.toLocaleString()} tok`).join(" · ")}
           </p>
         )}
@@ -118,13 +151,13 @@ export function UsageView() {
             <p className="mt-0.5 font-mono font-semibold">{formatUsd(data.total_cost_usd)}</p>
           </div>
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Provider Prompt Cache (historis)</span>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{id ? "Cache provider (historis)" : "Provider cache (all time)"}</span>
             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
               {(data.total_cached_tokens ?? 0).toLocaleString()} tok
             </p>
           </div>
           <div className="rounded-lg border px-3 py-2" style={{ background: "var(--bg)", borderColor: "var(--border)" }}>
-            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Total Token Dihemat (historis)</span>
+            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{id ? "Estimasi hemat tercatat (historis)" : "Recorded savings estimate (all time)"}</span>
             <p className="mt-0.5 font-mono font-semibold" style={{ color: "var(--ok)" }}>
               {(data.total_tokens_saved ?? 0).toLocaleString()} tok
             </p>
@@ -141,11 +174,13 @@ export function UsageView() {
         </p>
       </section>
 
+      <UsageProfileBreakdown profiles={data.today_by_profile} locale={locale} />
+
       <section
         className="rounded-[var(--radius-md)] border p-4"
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
-        <h2 className="text-sm font-semibold">{t.byModelTitle} · {hasToday ? "hari ini (UTC)" : "historis"}</h2>
+        <h2 className="text-sm font-semibold">{t.byModelTitle} · {hasToday ? (id ? "periode kuota" : "quota period") : (id ? "historis" : "all time")}</h2>
         {models.length === 0 ? (
           <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
             {t.emptyUsage}
@@ -156,11 +191,11 @@ export function UsageView() {
               <thead>
                 <tr className="border-b" style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}>
                   <th className="py-1.5">Model</th>
-                  <th className="py-1.5">Req</th>
+                  <th className="py-1.5">{id ? "Req tercatat" : "Recorded req"}</th>
                   <th className="py-1.5">In</th>
                   <th className="py-1.5">Cached</th>
                   <th className="py-1.5">Out</th>
-                  <th className="py-1.5">Biaya</th>
+                  <th className="py-1.5">{id ? "Biaya est." : "Cost est."}</th>
                   <th className="py-1.5">Avg</th>
                 </tr>
               </thead>
@@ -187,6 +222,9 @@ export function UsageView() {
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
         <h2 className="text-sm font-semibold">{t.recentUsageTitle}</h2>
+        <p className="mt-1 text-xs" style={{ color: "var(--ink-muted)" }}>
+          {id ? "30 catatan terakhir, termasuk periode sebelumnya." : "Latest 30 recorded requests, including earlier periods."}
+        </p>
         {data.recent.length === 0 ? (
           <p className="mt-2 text-xs" style={{ color: "var(--ink-muted)" }}>
             {t.emptyUsage}
@@ -195,7 +233,10 @@ export function UsageView() {
           <ul className="mt-2 divide-y text-xs" style={{ borderColor: "var(--border)" }}>
             {data.recent.map((r) => (
               <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}{r.api_profile ? ` · ${r.api_profile}` : ""}</span>
+                <time className="w-full" dateTime={r.created_at} style={{ color: "var(--ink-muted)" }}>
+                  {formatUtcTimestamp(r.created_at, locale)}
+                </time>
+                <span className="font-mono">{r.model_id} · {r.source.toUpperCase()}{r.source === "api" ? ` · ${r.api_profile ?? (id ? "profil tidak diketahui" : "unknown profile")}` : ""}</span>
                 <span style={{ color: "var(--ink-muted)" }}>
                   {r.tokens_in} in / {r.tokens_out} out
                   {(r.cached_tokens ?? 0) > 0 ? ` · ${r.cached_tokens} cached` : ""}
@@ -215,7 +256,7 @@ export function UsageView() {
                 )}
                 {r.context_saved_estimate != null && (
                   <span className="w-full font-mono" style={{ color: "var(--ink-muted)" }}>
-                    Context saved (est.): {r.context_saved_estimate} tok
+                    {id ? "Est. kompresi lokal" : "Local compression est."}: {r.context_saved_estimate} tok
                   </span>
                 )}
                 {r.estimated_system_tokens != null && (
@@ -250,7 +291,7 @@ export function UsageView() {
           className="rounded-[var(--radius-sm)] border px-3 py-1.5 font-medium"
           style={{ borderColor: "var(--border)", color: "var(--accent)" }}
         >
-          {t.exportData}
+          {id ? "Unduh data akun" : "Download account data"}
         </button>
         <button
           type="button"

@@ -49,6 +49,25 @@ class ModelUsageSummary(BaseModel):
     avg_latency_ms: int
 
 
+class OutcomeUsageSummary(BaseModel):
+    requests: int = 0
+    tokens: int = 0
+
+
+class ProfileUsageSummary(BaseModel):
+    profile: str
+    requests: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    cached_tokens: int = 0
+    cache_hit_saved_estimate: int = 0
+    context_saved_estimate: int = 0
+    context_other_estimate: int = 0
+    outcomes: dict[str, OutcomeUsageSummary] = Field(default_factory=dict)
+    usage_kind_tokens: dict[str, int] = Field(default_factory=dict)
+
+
 class UserUsageSummary(BaseModel):
     today_tokens_used: int
     daily_token_quota: int
@@ -68,3 +87,7 @@ class UserUsageSummary(BaseModel):
     today_by_source: list[SourceUsageSummary] = Field(default_factory=list)
     today_by_model: list[ModelUsageSummary] = Field(default_factory=list)
     today_usage_kind_tokens: dict[str, int] = Field(default_factory=dict)
+    today_by_profile: list[ProfileUsageSummary] = Field(default_factory=list)
+    quota_window_start: datetime
+    quota_window_end: datetime
+    as_of: datetime
