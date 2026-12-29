@@ -33,6 +33,20 @@ export interface ModelUsageItem {
   avg_latency_ms: number;
 }
 
+export interface ProfileUsageItem {
+  profile: string;
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  cached_tokens: number;
+  cache_hit_saved_estimate: number;
+  context_saved_estimate: number;
+  context_other_estimate: number;
+  outcomes: Record<string, { requests: number; tokens: number }>;
+  usage_kind_tokens: Record<string, number>;
+}
+
 export interface UserUsageSummary {
   today_tokens_used: number;
   daily_token_quota: number;
@@ -50,6 +64,10 @@ export interface UserUsageSummary {
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
   today_by_model?: ModelUsageItem[];
+  today_by_profile?: ProfileUsageItem[];
+  quota_window_start?: string;
+  quota_window_end?: string;
+  as_of?: string;
   today_usage_kind_tokens?: Record<string, number>;
   today_by_source?: Array<{
     source: string;
@@ -76,4 +94,16 @@ export function formatUsd(amount?: number): string {
   if (val < 0.0001) return "<$0.0001";
   if (val < 0.01) return `$${val.toFixed(4)}`;
   return `$${val.toFixed(2)}`;
+}
+
+// Legacy SQLite rows are serialized without an offset; their stored time is UTC.
+export function formatUtcTimestamp(value: string | undefined, locale: "id" | "en"): string {
+  if (!value) return "—";
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : value + "Z";
+  const date = new Date(normalized);
+  if (!Number.isFinite(date.valueOf())) return "—";
+  return new Intl.DateTimeFormat(locale === "id" ? "id-ID" : "en-GB", {
+    timeZone: "UTC", year: "numeric", month: "short", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).format(date) + " UTC";
 }
