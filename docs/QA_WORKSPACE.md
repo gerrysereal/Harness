@@ -105,3 +105,90 @@ Unimported data is explicitly unavailable. For future automated report
 ingestion, first define a trusted authenticated read-only or signed evidence
 channel. This phase does not execute arbitrary commands or test targets from
 the dashboard.
+
+## QA Runner (Phase 3 — registered HTTP contracts)
+
+A separate, opt-in worker performs only operator-configured HTTPS GET
+contract checks (HTTP status and optional top-level JSON string equality).
+It does not scan, execute commands, discover endpoints, follow redirects,
+send target credentials, use provider keys, or invoke a model. Start with
+public health endpoints of a project you own or have explicit test permission
+for. Private/internal network destinations, arbitrary ports and credentials
+in URLs are rejected; a private-network test runner requires a separately
+approved and isolated network design.
+
+The worker pins public DNS results using the existing HTTPS-only transport,
+preserves TLS/Host, uses no environment proxy, and caps checks at 6/project,
+4 projects/worker, 8 seconds/check and 16 KiB JSON bodies. It sends only
+sanitized outcomes, expected/observed status, latency and timestamps to
+Harness over HTTPS. Raw responses, target URL, secrets and exception
+messages never enter evidence. The receiver caps report bodies at 32 KiB.
+A dedicated token authorizes report ingestion only, scoped to the configured
+project IDs; it is not a Harness user or provider API key. The admin view
+requires an active admin session. The latest report per project is stored
+atomically; older or duplicate timestamps cannot overwrite newer reports.
+The UI refreshes on page open/manual refresh, with no polling or inference.
+
+### Rollout
+
+1. Before deploying backend, take the Runara PostgreSQL snapshot and record
+   the prior build. Migration `0015_qa_runner_latest` creates one new table,
+   changes no existing table. Do not reset or downgrade the live database
+   just to roll back. An older backend binary lacking the new migration may
+   refuse to start against a newer schema; use a reviewed compatibility
+   rollback or recovery plan.
+2. Enable only if desired: set backend secret `QA_RUNNER_TOKEN` to a
+   dedicated random URL-safe token, and `QA_RUNNER_PROJECTS=harness`.
+   Generate privately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+   Do not paste the generated token in chat/GitHub or use a shared account
+   API key. Without a valid token plus project list the receiver is disabled.
+   The UI still shows existing GitHub CI.
+3. Deploy backend, confirm `/healthz` and `/readyz`, then deploy frontend.
+   Use the same dedicated token on the worker; never give it DB credentials,
+   production encryption keys, model credentials or admin session cookies.
+4. Start a one-shot worker **only** after confirming permission and exact
+   test endpoints. The example below is for your own Harness deployment.
+   Run from an installed dev checkout:
+
+```powershell
+cd D:\harness\apps\api
+$secret = Read-Host 'Dedicated QA runner token' -AsSecureString
+$env:QA_RUNNER_TOKEN = [pscredential]::new('qa',$secret).GetNetworkCredential().Password
+$env:QA_INGEST_URL = 'https://api.conduplex.my.id/qa/runner/report'
+$env:QA_RUNNER_CONFIG = @'
+{"interval_seconds":300,"projects":[{"id":"harness","checks":[{"id":"health","url":"https://api.conduplex.my.id/healthz","expected_status":200,"json_key":"status","json_value":"ok"},{"id":"ready","url":"https://api.conduplex.my.id/readyz","expected_status":200,"json_key":"status","json_value":"ready"}]}]}
+'@
+try {
+  python -m app.evals.qa_runner --once
+} finally {
+  Remove-Item Env:QA_RUNNER_TOKEN -ErrorAction SilentlyContinue
+  Remove-Variable secret -ErrorAction SilentlyContinue
+}
+```
+
+5. Open QA Workspace as admin and refresh; inspect the last accepted report.
+   A failed check exits nonzero but still submits its failure evidence if
+   delivery works. A missing report is not a pass. A 202 indicates the
+   receiver accepted the submission; duplicate/older reports are ignored.
+   A report only shows the named check at its recorded time.
+6. Once the one-shot succeeds, optionally deploy the worker as a separate
+   background service with the platform owner's permission. Build from the
+   repository root using `docker build -f apps/qa-runner/Dockerfile -t harness-qa-runner .`.
+   The image installs only HTTPX + Pydantic, runs non-root, and starts a
+   sequential loop with minimum 60-second sleep between batches. It does
+   not listen on a public port; use a background worker/cron if supported,
+   not a web health-probed project. Give it only the three QA variables.
+   Default interval is 300 seconds. Keep one worker for each project,
+   not parallel replicas. If PaaS outbound HTTPS or same-platform public
+   ingress is unavailable, stop and report the connection failure; don't
+   weaken TLS, access private networks, or bypass platform restrictions.
+   Use authorized local execution as a separate deployment option.
+
+Project registration in this phase is explicitly configured by the operator:
+the backend `QA_RUNNER_PROJECTS` contains up to 20 approved IDs, and the
+worker configuration specifies exact endpoints for those IDs. Adding a
+project requires permission for the target and updating both configurations.
+Use a separate scoped installation if different trust domains need isolation;
+one configured token can report for its allowed project list. Removing IDs
+hides retired reports; nothing deletes historical DB data automatically.
+There is no web UI to run arbitrary checks or set target URLs.
