@@ -17,9 +17,32 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: mypy app
-      - run: pytest
+      - id: lint
+        run: ruff check .
+      - id: typecheck
+        run: mypy app
+      - id: tests
+        run: pytest --junitxml="${{ runner.temp }}/api-tests.xml"
+      - id: benchmark
+        run: python -m app.evals.compact_benchmark --json > "${{ runner.temp }}/compact-benchmark.json"
+      - name: API QA evidence
+        if: ${{ always() && !cancelled() }}
+        run: >-
+          python app/evals/qa_evidence.py --scope api
+          --lint "${{ steps.lint.outcome }}"
+          --typecheck "${{ steps.typecheck.outcome }}"
+          --tests "${{ steps.tests.outcome }}"
+          --junit "${{ runner.temp }}/api-tests.xml"
+          --benchmark-status "${{ steps.benchmark.outcome }}"
+          --benchmark "${{ runner.temp }}/compact-benchmark.json"
+          --output-dir "${{ runner.temp }}/qa-api"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: qa-api-evidence
+          path: ${{ runner.temp }}/qa-api/
+          retention-days: 14
+          if-no-files-found: error
 
   web:
     runs-on: ubuntu-latest
@@ -31,6 +54,25 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint:web
-      - run: pnpm typecheck:web
-      - run: pnpm test:web
+      - id: lint
+        run: pnpm lint:web
+      - id: typecheck
+        run: pnpm typecheck:web
+      - id: tests
+        run: pnpm --filter @harness/web test --reporter=default --reporter=junit --outputFile="${{ runner.temp }}/web-tests.xml"
+      - name: Web QA evidence
+        if: ${{ always() && !cancelled() }}
+        run: >-
+          python3 apps/api/app/evals/qa_evidence.py --scope web
+          --lint "${{ steps.lint.outcome }}"
+          --typecheck "${{ steps.typecheck.outcome }}"
+          --tests "${{ steps.tests.outcome }}"
+          --junit "${{ runner.temp }}/web-tests.xml"
+          --output-dir "${{ runner.temp }}/qa-web"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: qa-web-evidence
+          path: ${{ runner.temp }}/qa-web/
+          retention-days: 14
+          if-no-files-found: error

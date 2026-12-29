@@ -84,6 +84,7 @@ flowchart LR
 ### 7. Usage, Budget, Cost Intelligence & Eval QA
 - **Cost Intelligence (`/usage` & Admin)**: konfigurasi harga per model (`$/1M input`, `$/1M cached`, `$/1M output`), perhitungan biaya dengan diskon cached token, dan pembatasan **Daily Cost Limit (`$`)** per user (otomatis HTTP `429` saat melebihi budget).
 - **Evaluation & QA Engine (`Admin → Eval & QA`)**: benchmark multi-model deterministik (skor fakta/keyword, bebas halusinasi/kata terlarang, kebersihan AI Guard, latency, total token, dan biaya USD) lengkap dengan **Suite Starter (4 kasus)** dan leaderboard perbandingan.
+- **QA evidence offline (CI)**: [laporan regression dan compact benchmark](docs/QA_WORKSPACE.md) per commit, tanpa panggilan model untuk benchmark.
 
 ### 8. Multimodal, Lampiran & Remote MCP Sandbox
 - Unggah berkas (PDF, DOCX, TXT, kode) dan gambar/screenshot (pilih file, *drag-and-drop*, atau `Ctrl+V` langsung) dengan validasi *magic bytes*.
