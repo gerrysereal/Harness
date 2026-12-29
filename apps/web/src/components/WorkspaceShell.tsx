@@ -321,6 +321,11 @@ export function WorkspaceShell() {
                 API Saya
               </Link>
               {user.role === "admin" && (
+                <Link href="/qa" className="rounded-lg px-2 py-1.5 transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]" style={{ color: "var(--ink-muted)" }}>
+                  QA Workspace
+                </Link>
+              )}
+              {user.role === "admin" && (
                 <Link
                   href="/admin"
                   className="rounded-[var(--radius-sm)] px-2 py-1.5 font-medium transition hover:bg-[var(--surface-muted)]"
