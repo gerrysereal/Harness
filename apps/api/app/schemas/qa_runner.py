@@ -76,3 +76,26 @@ class QaRunnerSummary(BaseModel):
     enabled: bool
     projects: list[ProjectId]
     reports: list[QaStoredReport]
+
+
+class QaFinding(BaseModel):
+    check_id: ProjectId
+    expected_status: HttpStatus
+    status: Literal["open", "retested_pass"]
+    regression: bool
+    first_failure_at: AwareDatetime
+    last_failure_at: AwareDatetime
+    last_failure_run_id: UUID
+    last_failure: QaCheckResult
+    failure_count: int
+    last_observed_at: AwareDatetime
+    retested_at: AwareDatetime | None = None
+    checked_in_latest_run: bool = False
+
+
+class QaHistorySummary(BaseModel):
+    project_id: ProjectId
+    retention_runs: int
+    retained_runs: int
+    reports: list[QaStoredReport]
+    findings: list[QaFinding]

@@ -4,8 +4,9 @@ import { useEffect, useState } from "react";
 import { ApiError, apiFetch } from "@/lib/api";
 import { Locale } from "@/lib/i18n";
 import { formatUtcTimestamp } from "@/lib/usage";
+import { QaHistoryPanel } from "@/components/QaHistoryPanel";
 
-type Check = {
+export type Check = {
   check_id: string;
   outcome: "passed" | "failed" | "error";
   code: string;
@@ -13,7 +14,7 @@ type Check = {
   actual_status: number | null;
   latency_ms: number;
 };
-type Report = {
+export type Report = {
   received_at: string;
   report: {
     project_id: string;
@@ -101,5 +102,6 @@ export function QaRunnerPanel({ refresh, locale }: { refresh: number; locale: Lo
     {loading && <p className="text-xs" style={muted}>{id ? "Memuat…" : "Loading…"}</p>}
     {error && <p role="alert" className="text-xs" style={{ color: "var(--danger)" }}>{id ? "Laporan tidak tersedia; data sebelumnya mungkin kedaluwarsa." : "Report unavailable; previous data may be stale."}</p>}
     {data && <QaRunnerResults data={data} locale={locale} />}
+    {data?.enabled && data.projects.length > 0 && <QaHistoryPanel projects={data.projects} refresh={refresh} locale={locale} />}
   </section>;
 }
