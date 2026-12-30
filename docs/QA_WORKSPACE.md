@@ -192,3 +192,41 @@ Use a separate scoped installation if different trust domains need isolation;
 one configured token can report for its allowed project list. Removing IDs
 hides retired reports; nothing deletes historical DB data automatically.
 There is no web UI to run arbitrary checks or set target URLs.
+
+## QA History & Findings (Phase 4)
+
+Migration `0016_qa_runner_history` creates a separate indexed table and copies the
+previously saved latest report for each project. Earlier overwritten reports
+cannot be reconstructed. The existing latest-report API and runner configuration
+are unchanged. Each newly accepted, strictly newer report is appended and the
+oldest rows beyond **100 runs per project** are pruned in the same transaction.
+Duplicate timestamps and older reports are ignored, as before. This is a rolling
+count limit, not a guaranteed time span; at a five-minute interval it is roughly
+eight hours. Retired project histories remain stored but are not exposed; remove
+them only through a separately reviewed data-maintenance operation.
+
+The admin-only History & Findings panel loads one registered project at a time,
+on page load, selection, or manual refresh. It shows up to 20 recent runs
+with expandable check details and derives findings from the retained 100 runs.
+No model/provider request, polling, new worker, or extra runtime dependency is used.
+
+- **Open:** the last observed outcome for a check was failed or error.
+- **Retest passed:** a subsequent observed pass followed the failure episode.
+  This demonstrates a successful check only, not that a root cause was fixed.
+- A regression requires a prior observed pass within retained history.
+  Missing checks never close findings; the panel identifies checks omitted in
+  the most recent run. Contracts are grouped by check ID and expected HTTP
+  status; operators must use a new check ID when changing the target or JSON
+  expectation so unrelated contracts are not compared.
+- Finding episodes are derived, not permanent tickets; retention can remove
+  earlier failures or previous passes. No claim is made about unretained evidence.
+
+Rollout: snapshot the database and record the active compatible build before
+redeploying the backend; verify migration 0016 and readiness, then deploy web.
+Do not downgrade/reset the production database. Older backend images lacking
+0016 may fail to start against a migrated schema. No new environment variables
+or runner changes are required. The existing one-shot command still works.
+After deployment, the previous latest report should appear in history; run
+one fresh authorized health/ready check, refresh and verify both records.
+Failure/retest examples are tested offline with synthetic API fixtures; do not
+deliberately make production unhealthy or submit fabricated production reports.

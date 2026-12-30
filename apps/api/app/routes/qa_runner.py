@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import Insert as PgInsert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import Insert as SqliteInsert
@@ -14,10 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db import get_db
-from app.models import QaRunnerLatest, User
+from app.evals.qa_history import DISPLAY_RUNS, RETENTION_RUNS, derive_findings
+from app.models import QaRunnerHistory, QaRunnerLatest, User
 from app.schemas.qa_runner import (
     MAX_PROJECTS,
     MAX_REPORT_BYTES,
+    ProjectId,
+    QaHistorySummary,
     QaRunnerReport,
     QaRunnerSummary,
     QaStoredReport,
@@ -96,6 +99,25 @@ async def ingest_runner_report(
         where=QaRunnerLatest.finished_at < finished,
     ).returning(QaRunnerLatest.project_id)
     stored = (await db.execute(stmt)).scalar_one_or_none() is not None
+    if stored:
+        # The latest-row upsert serializes accepted writes for the same project.
+        # Append and prune within that transaction; stale reports never enter history.
+        db.add(QaRunnerHistory(**values))
+        await db.flush()
+        cutoff = (
+            select(QaRunnerHistory.finished_at)
+            .where(QaRunnerHistory.project_id == report.project_id)
+            .order_by(QaRunnerHistory.finished_at.desc())
+            .offset(RETENTION_RUNS - 1)
+            .limit(1)
+            .scalar_subquery()
+        )
+        await db.execute(
+            delete(QaRunnerHistory).where(
+                QaRunnerHistory.project_id == report.project_id,
+                QaRunnerHistory.finished_at < cutoff,
+            )
+        )
     await db.commit()
     return {"stored": stored}
 
@@ -127,4 +149,39 @@ async def runner_summary(
             )
             for row in records
         ],
+    )
+
+
+@router.get("/admin/qa/runner/history", response_model=QaHistorySummary)
+async def runner_history(
+    project_id: ProjectId,
+    response: Response,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> QaHistorySummary:
+    response.headers["Cache-Control"] = "private, no-store"
+    key, projects = runner_config()
+    if not key or project_id not in projects:
+        raise HTTPException(404, "QA project unavailable")
+    records = (
+        await db.scalars(
+            select(QaRunnerHistory)
+            .where(QaRunnerHistory.project_id == project_id)
+            .order_by(QaRunnerHistory.finished_at.desc())
+            .limit(RETENTION_RUNS)
+        )
+    ).all()
+    reports = [
+        QaStoredReport(
+            report=QaRunnerReport.model_validate_json(row.report_json),
+            received_at=row.received_at,
+        )
+        for row in records
+    ]
+    return QaHistorySummary(
+        project_id=project_id,
+        retention_runs=RETENTION_RUNS,
+        retained_runs=len(reports),
+        reports=reports[:DISPLAY_RUNS],
+        findings=derive_findings(reports),
     )

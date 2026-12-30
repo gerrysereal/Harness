@@ -7,7 +7,7 @@ from app.models.knowledge_base import KbChunk, KbCollection, KbDocument
 from app.models.mcp_server import McpServer
 from app.models.model_config import ModelConfig
 from app.models.provider import ModelProvider
-from app.models.qa_runner import QaRunnerLatest
+from app.models.qa_runner import QaRunnerHistory, QaRunnerLatest
 from app.models.setting import AppSetting
 from app.models.usage import UsageLog
 from app.models.user import User, UserSession
@@ -28,6 +28,7 @@ __all__ = [
     "Message",
     "ModelConfig",
     "ModelProvider",
+    "QaRunnerHistory",
     "QaRunnerLatest",
     "UploadedFile",
     "UsageLog",
