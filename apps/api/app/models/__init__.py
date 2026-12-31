@@ -8,6 +8,7 @@ from app.models.mcp_server import McpServer
 from app.models.model_config import ModelConfig
 from app.models.provider import ModelProvider
 from app.models.qa_runner import QaRunnerHistory, QaRunnerLatest
+from app.models.security_finding import SecurityFindingCollection
 from app.models.setting import AppSetting
 from app.models.usage import UsageLog
 from app.models.user import User, UserSession
@@ -30,6 +31,7 @@ __all__ = [
     "ModelProvider",
     "QaRunnerHistory",
     "QaRunnerLatest",
+    "SecurityFindingCollection",
     "UploadedFile",
     "UsageLog",
     "User",

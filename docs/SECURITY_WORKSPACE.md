@@ -75,3 +75,43 @@ timestamps/counts, or oversize output fail rather than partially converting.
 Source data is never included in error messages. No model, network, shell,
 database, ARTEX runtime or deployment changes are needed. The serialized fixture
 is source-contract-shaped synthetic data, not an actual export from the lab.
+
+## Phase 3: private persisted metadata (opt-in)
+
+The local import and synthetic demo still work. Import itself sends nothing to
+the backend. To save, use a separate explicit storage consent in the
+**Temuan tersimpan** panel. Only records declaring `operator-reviewed` are
+eligible; a synthetic or mixed preview cannot be saved. Review and sanitize
+titles, summaries and remediation before consenting; neither a label nor the
+validator independently proves the accuracy, authorization, or secrecy of text.
+
+The backend exposes session-authenticated, admin-only GET/POST
+`/admin/security/findings` and POST `/admin/security/findings/remove`. Mutations
+require the existing CSRF token and explicit review/removal confirmation.
+Records belong to the signed-in account, never a client-supplied user ID.
+Other administrators cannot see them. One bounded collection per account
+holds up to 100 distinct identities and 64 KiB of serialized metadata, with
+revision-based compare-and-swap to prevent lost concurrent updates. Identical
+reimports are idempotent; conflicting metadata or stale revisions reject the
+entire change. Refresh before retrying. Removing an individual record requires
+confirmation. Findings are included in the owner's own account data export and
+are deleted by account deletion (foreign key cascade). No raw evidence,
+model, task dispatch, live ARTEX API, or automated QA status update is added.
+
+### Rollout
+
+Migration `0017_security_findings` creates one new table; no existing data is
+changed or seeded. Take a DB snapshot before deploying the backend from the
+merged revision. Verify migration/startup and liveness/readiness; unauthenticated
+GET `/admin/security/findings` should return 401. Then redeploy the frontend.
+Do not reset or downgrade the database to test; earlier app revisions may not
+recognize the new head.
+
+Safe live smoke: sign in as administrator, confirm saved count is 0 for a
+fresh account, import the synthetic converter fixture, confirm its preview
+works but the storage button cannot be used, then clear/reload. A non-admin
+must not access the page or API. Do not relabel a synthetic example or seed
+fake production findings. Persistence, deduplication, conflict detection,
+account isolation, explicit deletion and cascade are exercised in automated
+fixtures. Actual saved data requires an existing authorized, operator-reviewed
+finding; no need to create one merely to test the production path.
