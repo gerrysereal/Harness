@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Response
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.capacity.diagnostics import recent_diagnostics
 from app.capacity.limits import (
     effective_daily_quota,
     effective_user_rpm,
@@ -216,6 +217,7 @@ async def get_my_usage(
         today_zero_cost_tokens=today_zero_cost,
         by_model=by_model,
         recent=[UsageLogOut.model_validate(r) for r in recent_rows],
+        gateway_diagnostics=recent_diagnostics(uid),
         today_by_source=sorted(by_source.values(), key=lambda x: x.source),
         today_by_model=sorted(day_models.values(), key=lambda x: x.model_id),
         today_usage_kind_tokens=kind_tokens,

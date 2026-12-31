@@ -13,6 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.capacity.diagnostics import record_accounting_failure, record_local_rejection
 from app.capacity.limits import (
     calculate_cost_usd,
     effective_daily_quota,
@@ -147,7 +148,12 @@ async def v1_chat_completions(
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
-    return await execute_chat_completion(payload, request, user, db, provider)
+    try:
+        return await execute_chat_completion(payload, request, user, db, provider)
+    except HTTPException as exc:
+        if not getattr(request.state, "harness_preflight_complete", False):
+            record_local_rejection(request, user.id, exc)
+        raise
 
 
 async def execute_chat_completion(
@@ -684,6 +690,7 @@ async def execute_chat_completion(
     # A pool ping/recycle cannot protect a connection held through a long stream.
     await db.commit()
     usage_sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+    request.state.harness_preflight_complete = True
 
     async def persist_completion_usage(**values: Any) -> bool:
         # The request session is no longer responsible for completion accounting.
@@ -692,6 +699,15 @@ async def execute_chat_completion(
             async with usage_sessions() as usage_db:
                 await record_usage(usage_db, **values)
         except SQLAlchemyError as exc:
+            record_accounting_failure(
+                user_id=user.id,
+                request_id=completion_id,
+                route=api_profile,
+                tokens_in=values["tokens_in"],
+                tokens_out=values["tokens_out"],
+                cached_tokens=values.get("cached_tokens", 0),
+                usage_kind=values["usage_kind"],
+            )
             logger.error(
                 "API usage persistence failed request_id=%s profile=%s "
                 "tokens_in=%s tokens_out=%s cached_tokens=%s error_type=%s",

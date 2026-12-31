@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.capacity.diagnostics import clear_user_diagnostics, recent_diagnostics
 from app.db import get_db
 from app.files.storage import resolve_user_storage_path
 from app.models import Conversation, Message, SecurityFindingCollection, UploadedFile, UsageLog
@@ -77,6 +78,9 @@ async def export_my_data(
         "messages": [MessageOut.model_validate(m).model_dump(mode="json") for m in msgs],
         "files": [FileOut.model_validate(f).model_dump(mode="json") for f in files],
         "usage": [UsageLogOut.model_validate(u).model_dump(mode="json") for u in usage_rows],
+        "gateway_diagnostics": [
+            item.model_dump(mode="json") for item in recent_diagnostics(auth.user.id)
+        ],
     }
 
 
@@ -90,8 +94,10 @@ async def delete_my_account(
         await db.scalars(select(UploadedFile).where(UploadedFile.user_id == auth.user.id))
     ).all()
     disk_paths = [resolve_user_storage_path(f.stored_rel_path) for f in files]
+    user_id = auth.user.id
     await db.delete(auth.user)
     await db.commit()
+    clear_user_diagnostics(user_id)
     for p in disk_paths:
         p.unlink(missing_ok=True)
     clear_session_cookies(response)

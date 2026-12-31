@@ -128,5 +128,16 @@ async def test_accounting_failure_is_explicit_and_never_retries_provider(
         # A failed accounting attempt cannot publish an unaccounted cache entry.
         assert response.headers.get("X-Harness-Cache") != "HIT"
         assert response_cache.stats()["entries"] == 0
+        summary = (await client.get("/usage/me")).json()
+        alerts = summary["gateway_diagnostics"]
+        assert summary["today_tokens_used"] == 0
+        assert len(alerts) == 1
+        alert = alerts[0]
+        assert alert["kind"] == "accounting_uncertain"
+        assert alert["request_id"] == response.headers["X-Harness-Request-ID"]
+        assert (alert["tokens_in"], alert["tokens_out"], alert["cached_tokens"]) == (12, 4, 0)
+        assert alert["usage_kind"] == "reported"
+        assert "PRIVATE_SQL" not in str(alerts)
+        assert "PRIVATE_PARAMS" not in str(alerts)
     async with db_session_factory() as db:
         assert not (await db.scalars(select(UsageLog))).all()
