@@ -6,10 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.files.storage import resolve_user_storage_path
-from app.models import Conversation, Message, UploadedFile, UsageLog
+from app.models import Conversation, Message, SecurityFindingCollection, UploadedFile, UsageLog
 from app.schemas.auth import UserPublic, UserUpdateRequest
 from app.schemas.conversation import ConversationOut, MessageOut
 from app.schemas.files import FileOut
+from app.schemas.security_findings import finding_list
 from app.schemas.usage import UsageLogOut
 from app.security.cookies import clear_session_cookies
 from app.security.deps import AuthContext, get_current_auth, require_csrf
@@ -66,7 +67,11 @@ async def export_my_data(
             .order_by(UsageLog.created_at.asc())
         )
     ).all()
+    collection = await db.get(SecurityFindingCollection, auth.user.id)
     return {
+        "security_findings": (
+            finding_list.validate_json(collection.findings_json) if collection else []
+        ),
         "user": UserPublic.model_validate(auth.user).model_dump(mode="json"),
         "conversations": [ConversationOut.model_validate(c).model_dump(mode="json") for c in convs],
         "messages": [MessageOut.model_validate(m).model_dump(mode="json") for m in msgs],
