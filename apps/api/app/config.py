@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     qa_runner_projects: str = ""
     artex_status_token: SecretStr = SecretStr("")
     artex_status_owner_id: str = ""
+    artex_findings_token: SecretStr = SecretStr("")
+    artex_findings_project: str = ""
+    artex_findings_source_instance: str = ""
 
     @property
     def async_database_url(self) -> str:

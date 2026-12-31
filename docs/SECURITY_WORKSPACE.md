@@ -234,3 +234,54 @@ the local GET never receives the connector token. The admin read requires
 a session and is scoped to the configured owner. The status is **not** proof
 that the ARTEX runner, model integration, tools or assessment actually work.
 Reviewed findings still use the existing explicit import/review workflow.
+
+### ARTEX reviewed metadata inbox (connector phase 2)
+
+Optional one-way transfer of the canonical, already-reviewed metadata produced
+by the offline ARTEX converter above. No ARTEX endpoint, task dispatch, tool
+control, raw export, evidence content, target URL, or model request is involved.
+The receiver accepts only the converter's fixed title, workflow/count summary,
+remediation text, stable ID, timestamp and severity. It verifies a single
+configured project and source-instance identifier; those labels are operator
+claims, not proof of authorization or verification.
+
+Configure backend only: reuse the existing `ARTEX_STATUS_OWNER_ID` admin UUID;
+set `ARTEX_FINDINGS_TOKEN` to a new random token distinct from health and QA
+tokens, `ARTEX_FINDINGS_PROJECT=synthetic-lab`, and
+`ARTEX_FINDINGS_SOURCE_INSTANCE=artex-demo` for the synthetic smoke test.
+No DB migration. Keep the ARTEX console private. Reconfigure the project/source
+only after deciding the authorized scope.
+
+Example from a trusted checkout on the VPS, using synthetic data (no model calls):
+
+```bash
+python3 apps/api/app/evals/artex_metadata.py \
+  --input docs/examples/artex-findings.synthetic.json \
+  --output /tmp/artex-sync-demo.json --project synthetic-lab \
+  --source-instance artex-demo --provenance synthetic
+python3 apps/api/app/evals/artex_findings_sync.py \
+  --input /tmp/artex-sync-demo.json --project synthetic-lab \
+  --source-instance artex-demo --check
+export ARTEX_FINDINGS_INGEST_URL='https://api.conduplex.my.id/security/artex/preview'
+read -rsp 'ARTEX preview token: ' ARTEX_FINDINGS_TOKEN
+export ARTEX_FINDINGS_TOKEN
+printf '\n'
+python3 apps/api/app/evals/artex_findings_sync.py \
+  --input /tmp/artex-sync-demo.json --project synthetic-lab \
+  --source-instance artex-demo --send-reviewed
+unset ARTEX_FINDINGS_TOKEN
+```
+
+For real reviewed defensive metadata, the operator selects the local export,
+runs the existing converter offline, examines the complete normalized preview
+and explicitly chooses `--send-reviewed` using the configured scope. Do not
+send raw exports or secrets. No automatic export collection or repeating job.
+In Security Workspace, select **Load ARTEX preview**. It merges with the local
+preview using the existing identity/conflict rules. Existing explicit consent
+is required to persist; synthetic records cannot be saved. No upload writes
+a findings collection. A successful delivery replaces the single pending batch
+per process, accessible for 15 minutes; expired data is discarded on access.
+It is not a durable queue; restarts and multiple workers may lose the batch.
+Review and save before replacing it; a stale or missing inbox is not proof that
+there are no findings. Limits: 64 KiB, 100 records, 10 seconds between accepted
+uploads. Separate token rotation and scope changes invalidate the old receipt.
