@@ -24,3 +24,54 @@ Bounded to 64 KiB per file, 100 unique findings per in-memory preview. Duplicate
 Before using actual evidence, obtain explicit asset authorization, manually review and redact metadata, and map fields to this schema. Do not upload native ARTEX exports directly: the installed release's actual finding schema needs separate verification. No raw HTTP, credentials, secrets, personal data, or exploit instructions should be placed in the text fields. The importer cannot guarantee that text is secret-free.
 
 Future work (not implemented): mapping a reviewed export from the pinned ARTEX release, durable access-controlled records and audited retest evidence, then optional bounded analysis via the existing Harness model gateway. No automatic testing or scanning from this preview.
+
+## Phase 2: offline ARTEX findings metadata converter
+
+ARTEX Core v0.7.2 (commit `1418228fc374b9df6bcb2fa1dded695571bf7ceb`) exposes its
+[Findings JSON export](https://github.com/BaaRai/ARTEX/blob/v0.7.2/server/server.go#L2748-L2848)
+as a JSON array of [FindingDTO objects](https://github.com/BaaRai/ARTEX/blob/v0.7.2/server/dto.go#L514-L549).
+The standalone `finding_id` and `id` are identical in this export; `ts` is the
+record's creation timestamp (not necessarily the time of the latest verification).
+Unlike Markdown/ZIP, JSON does not contain original HTTP body files, but can
+still carry sensitive free text, report content, asset labels and evidence metadata.
+
+The converter runs locally, with Python standard library only. It keeps the two
+matching standalone IDs, recognized severity and workflow status, creation time
+(normalized to UTC), and bounded traffic count/evidence version. The source text,
+name, class, raw evidence, assets, headers, bindings, and every other field are
+discarded. The output uses a generic title and a review reminder; it does not
+invent a vulnerability description, fix, or verification result. Keep the source
+file private and use a single explicitly authorized project per export. IDs are
+scoped to the supplied stable source instance and project. Do not reuse the same
+source instance identifier for a reset/replaced ARTEX database.
+
+**Smoke test without a real finding or model call:** from the Harness repository
+on PowerShell:
+
+```powershell
+cd D:\harness\apps\api
+python -m app.evals.artex_metadata --input ..\..\docs\examples\artex-findings.synthetic.json --output "$HOME\Downloads\artex-preview-demo.json" --project synthetic-lab --source-instance artex-demo --provenance synthetic
+```
+
+Use a new output filename if one exists; the converter never overwrites.
+Review the generated file and import it via Security Workspace. Expect one
+`Medium` synthetic record with ID `artex-42`. There must be no raw evidence markers.
+
+When an existing **authorized, reviewed** real finding is available, in ARTEX
+select only the relevant findings, then choose Export > Selected > JSON. Save
+the file privately. Do not use Markdown/ZIP or export all unrelated assets.
+Run the same command with its private input path, a fresh output filename,
+the intended project and stable instance identifiers, and
+`--provenance operator-reviewed`. Nothing is transmitted by the converter or
+preview. Review the output before import. If needed, the operator may replace
+the generic title/summary/remediation with independently reviewed safe text
+within the preview schema bounds. A source workflow label such as "confirmed"
+is not verification by Harness. Ingestion into durable storage, retests and
+optional AI analysis remain separate future stages.
+
+Input is bounded to 1 MiB and 100 findings, and output to 64 KiB.
+Malformed JSON, mismatched or duplicated IDs, unknown statuses/severity, invalid
+timestamps/counts, or oversize output fail rather than partially converting.
+Source data is never included in error messages. No model, network, shell,
+database, ARTEX runtime or deployment changes are needed. The serialized fixture
+is source-contract-shaped synthetic data, not an actual export from the lab.
