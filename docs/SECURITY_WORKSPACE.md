@@ -182,3 +182,55 @@ one call with no conversational history or tool schema, and using exact hits
 only when evidence matches. Measure provider-reported tokens and cache read
 separately from local estimates; no paid repeat benchmark or unrestricted
 agent execution is necessary.
+
+## ARTEX Connector — phase 1 (health only)
+
+ARTEX remains inside its separate private VPS; no shell, task dispatch, target,
+tool, model, traffic, evidence or finding API is exposed through this connector.
+The only integration in this phase is a one-way status receipt. The sender
+reads the pinned ARTEX Core loopback health endpoint
+(`http://127.0.0.1:8787/api/health`) and sends the two-field JSON
+`{"version":1,"health":"ok"}` or `{"version":1,"health":"unavailable"}`.
+It does not forward the health response body, network addresses, or credentials.
+
+1. On the Harness backend only, configure `ARTEX_STATUS_OWNER_ID` with the UUID
+   from the intended administrator's own account export (`user.id`), and
+   `ARTEX_STATUS_TOKEN` with a **new, dedicated, random** token (e.g. generate
+   privately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`).
+   Do not use a Harness model key, ARTEX account password, or QA token.
+   The connector is disabled unless both settings are valid. No migration.
+2. After deploying backend and frontend, copy only
+   `apps/api/app/evals/artex_status.py` to the authorized ARTEX VPS.
+   Python standard library is sufficient; no package install, Docker socket,
+   or database access is required. Keep the ARTEX panel private.
+3. In the VPS shell, set `ARTEX_STATUS_INGEST_URL` to your Harness HTTPS endpoint
+   ending in `/security/artex/status`. Read the same dedicated token into the
+   environment without echoing it. Run once, for example:
+
+   ```bash
+   export ARTEX_STATUS_INGEST_URL='https://api.conduplex.my.id/security/artex/status'
+   read -rsp 'ARTEX status token: ' ARTEX_STATUS_TOKEN
+   export ARTEX_STATUS_TOKEN
+   printf '\n'
+   python3 artex_status.py --once
+   unset ARTEX_STATUS_TOKEN
+   ```
+
+   Expected on a healthy local console: `ARTEX health=ok delivered=true`.
+   No AI tokens or assessment operations are used.
+4. Open Security Workspace as the configured owner and click Refresh status.
+   It should show a connector-reported healthy state and server receipt time;
+   another administrator sees disabled. A receipt older than 180 seconds shows
+   stale, not healthy. The receipt is process-local; backend restarts and
+   multi-worker routing can lose it. Once the one-shot test is verified, an
+   operator may explicitly use `--loop` in the same dedicated VPS session to
+   send once per minute (Ctrl+C stops it). The sender never accepts commands.
+   For persistent multi-worker status, storage can be added separately.
+
+The ingress accepts only the exact version and health enum, 256 bytes max,
+rejects extra fields/duplicate keys, and rate-limits accepted heartbeats.
+Operator-configured HTTPS is required; neither URL follows redirects and
+the local GET never receives the connector token. The admin read requires
+a session and is scoped to the configured owner. The status is **not** proof
+that the ARTEX runner, model integration, tools or assessment actually work.
+Reviewed findings still use the existing explicit import/review workflow.
