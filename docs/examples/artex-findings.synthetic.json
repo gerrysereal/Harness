@@ -1,0 +1,22 @@
+[
+  {
+    "id": "42",
+    "finding_id": "42",
+    "vulnclass": "synthetic-config",
+    "name": "SYNTHETIC fixture only",
+    "severity": "medium",
+    "status": "pending",
+    "report_state": "none",
+    "summary": "Synthetic raw text marker (must not be copied)",
+    "evidence": "SYNTHETIC_RAW_EVIDENCE_DO_NOT_COPY",
+    "report": "SYNTHETIC_REPORT_DO_NOT_COPY",
+    "traffic_count": 0,
+    "evidence_version": 0,
+    "report_evidence_version": 0,
+    "report_stale": false,
+    "poe_level": 0,
+    "verification_status": "",
+    "verification_note": "SYNTHETIC_NOTE_DO_NOT_COPY",
+    "ts": "2026-12-31T07:00:00+07:00"
+  }
+]
