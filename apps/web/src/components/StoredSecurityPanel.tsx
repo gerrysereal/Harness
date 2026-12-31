@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { FindingAnalysisPanel } from "@/components/FindingAnalysisPanel";
 import { ApiError } from "@/lib/api";
 import { Locale } from "@/lib/i18n";
 import { findingKey, SecurityFinding } from "@/lib/security-preview";
@@ -66,8 +67,8 @@ export function StoredSecurityPanel({
         onClick={() => setRefresh(v => v + 1)}>{id ? "Muat ulang" : "Refresh"}</button>
     </div>
     <p className="text-xs" style={muted}>{id
-      ? "Simpan secara eksplisit ke database Harness. Maks 100 temuan / 64 KiB per akun. Demo sintetis tidak bisa disimpan. Tidak ada pemindaian, pengiriman ke ARTEX, atau AI."
-      : "Explicit save to the Harness database. Max 100 findings / 64 KiB per account. Synthetic demos cannot be saved. No scanning, ARTEX dispatch, or AI."}</p>
+      ? "Simpan secara eksplisit ke database Harness. Maks 100 temuan / 64 KiB per akun. Demo sintetis tidak bisa disimpan. Penyimpanan sendiri tidak memanggil ARTEX, AI, atau melakukan pemindaian."
+      : "Explicit save to the Harness database. Max 100 findings / 64 KiB per account. Synthetic demos cannot be saved. Saving itself does not scan, dispatch to ARTEX, or call AI."}</p>
     <label className="flex items-start gap-2 text-xs">
       <input type="checkbox" checked={consent} disabled={busy || !canSave || !stored || refreshRequired}
         onChange={e => setConsentedFindings(e.target.checked ? findings : null)} className="mt-0.5" />
@@ -108,5 +109,6 @@ export function StoredSecurityPanel({
           </article>)}
         </div>}
     </>}
+    {stored && <FindingAnalysisPanel key={stored.revision} findings={stored.findings} revision={stored.revision} locale={locale} csrf={csrf} />}
   </section>;
 }

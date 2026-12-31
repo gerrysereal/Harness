@@ -109,3 +109,28 @@ class FindingsCollection(StrictModel):
 
 
 finding_list = TypeAdapter(list[ReviewedFinding])
+
+
+class FindingAnalysisRequest(FindingIdentity):
+    expected_revision: Revision
+    model_id: Annotated[str, Field(min_length=1, max_length=120)]
+    locale: Literal["id", "en"] = "id"
+
+    @field_validator("model_id")
+    @classmethod
+    def explicit_model(cls, value: str) -> str:
+        if value == "auto" or value.strip() != value or not value:
+            raise ValueError("Select explicit model")
+        return value
+
+
+class FindingAnalysisRun(FindingAnalysisRequest):
+    preview_key: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def confirmation_required(cls, value: object) -> bool:
+        if value is not True:
+            raise ValueError("Analysis approval required")
+        return True

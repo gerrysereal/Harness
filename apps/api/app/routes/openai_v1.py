@@ -146,6 +146,26 @@ async def v1_chat_completions(
     db: AsyncSession = Depends(get_db),
     provider: ChatProvider = Depends(get_chat_provider),
 ) -> StreamingResponse | JSONResponse:
+    return await execute_chat_completion(payload, request, user, db, provider)
+
+
+async def execute_chat_completion(
+    payload: OpenAIChatRequest,
+    request: Request,
+    user: User,
+    db: AsyncSession,
+    provider: ChatProvider,
+    *,
+    analysis_namespace: str | None = None,
+) -> StreamingResponse | JSONResponse:
+    """Shared inference pipeline; internal callers must enforce capacity/auth."""
+    if analysis_namespace is not None and (
+        payload.stream or payload.tools or payload.tool_choice or payload.model == "auto"
+        or len(payload.messages) != 2
+        or [m.role for m in payload.messages] != ["system", "user"]
+        or any(m.tool_calls or m.tool_call_id for m in payload.messages)
+    ):
+        raise HTTPException(400, "Analysis requires one tool-free completion")
     enforce_user_rate_limit(user)
     cd_rem = guard_cooldown.check_remaining(user.id)
     if cd_rem > 0:
@@ -174,9 +194,12 @@ async def v1_chat_completions(
     opt_cfg = await get_optimizer_settings(db)
     blocklist_terms = parse_blocklist(guard_cfg.custom_blocklist)
     # The separate URL is explicit opt-in; normal /v1 behavior is unchanged.
-    compact_mode = request.url.path.endswith("/compact/chat/completions")
+    compact_mode = analysis_namespace is None and request.url.path.endswith(
+        "/compact/chat/completions"
+    )
     raw_turns, _, tokens_saved = _build_turns(
         payload, model, compress=opt_cfg.compress_context and not compact_mode
+        and analysis_namespace is None
     )
     turns: list[ChatTurn] = []
     for t in raw_turns:
@@ -264,8 +287,12 @@ async def v1_chat_completions(
         ],
         separators=(",", ":"),
     )
+    if analysis_namespace is not None:
+        # Different evidence identities and analysis policy must never share cache entries.
+        namespace = json.dumps([namespace, "security-analysis-v1", analysis_namespace])
     semantic_eligible = (
-        opt_cfg.semantic_cache and single_user_v1 and bool(turns) and turns[-1].role == "user"
+        analysis_namespace is None and opt_cfg.semantic_cache and single_user_v1
+        and bool(turns) and turns[-1].role == "user"
     )
     semantic_prompt = turns[-1].content if semantic_eligible else ""
     semantic_namespace = (
@@ -289,13 +316,13 @@ async def v1_chat_completions(
             cache_hit_layer = "semantic"
 
     def guard_output(text: str) -> str:
-        if not guard_cfg.output_filter:
+        if not guard_cfg.output_filter and analysis_namespace is None:
             return text
         return inspect_text(
             text,
             direction="output",
-            redact_secrets=guard_cfg.redact_secrets,
-            redact_pii_id=guard_cfg.redact_pii_id,
+            redact_secrets=guard_cfg.redact_secrets or analysis_namespace is not None,
+            redact_pii_id=guard_cfg.redact_pii_id or analysis_namespace is not None,
             check_injection=False,
         ).sanitized_text
 
@@ -930,7 +957,8 @@ async def v1_chat_completions(
     tokens_out_reported: int | None = None
     cached_tokens = 0
     calls: dict[int, dict[str, str]] = {}
-    finish_reason = "stop"
+    finish_reason = "unknown" if analysis_namespace is not None else "stop"
+    provider_done = False
     status_label = "cancelled"
     error_code: str | None = None
     upstream_status: int | None = None
@@ -973,6 +1001,7 @@ async def v1_chat_completions(
                     headers=error_headers(error_code, upstream_status),
                 )
             elif isinstance(ev, DoneEvent):
+                provider_done = True
                 if ev.finish_reason:
                     finish_reason = ev.finish_reason
                 if ev.prompt_tokens is not None:
@@ -982,6 +1011,13 @@ async def v1_chat_completions(
                     tokens_out_reported = ev.completion_tokens
                 if ev.cached_tokens is not None and ev.cached_tokens > 0:
                     cached_tokens = ev.cached_tokens
+        if analysis_namespace is not None and not provider_done:
+            status_label = "error"
+            error_code = "upstream_stream_incomplete"
+            mark_upstream_backoff(error_code)
+            raise HTTPException(
+                502, "Incomplete analysis response", headers=error_headers(error_code)
+            )
         try:
             safe_calls = completed_calls(calls, finish_reason)
         except ToolCallValidationError as exc:

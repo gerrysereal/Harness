@@ -114,13 +114,13 @@ export function SecurityView() {
   return <main className="mx-auto max-w-4xl px-5 py-8 space-y-5">
     <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4" style={{ borderColor: "var(--border)" }}>
       <div><h1 className="text-lg font-semibold">Security Workspace</h1><p className="text-xs mt-1" style={muted}>
-        {id ? "Tahap 3 · Preview dan penyimpanan metadata" : "Phase 3 · Metadata preview and storage"}
+        {id ? "Tahap 4 · Preview, penyimpanan, dan analisis metadata" : "Phase 4 · Metadata preview, storage, and analysis"}
       </p></div>
       <Link href="/" className="underline text-xs" style={accent}>{t.backToChat}</Link>
     </header>
     <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
       <p>{id ? "Impor JSON yang sudah disanitasi dan dinormalisasi ke format Harness. Bukan ekspor ARTEX mentah." : "Import sanitized JSON normalized to the Harness format. Not a raw ARTEX export."}</p>
-      <p className="text-xs" style={muted}>{id ? "Impor hanya membuat preview lokal. Metadata yang ditinjau dapat disimpan secara eksplisit di panel penyimpanan. Tidak ada koneksi ARTEX, pemindaian, atau panggilan AI. Severity dan saran berasal dari file; bukan validasi keamanan." : "Import only creates a local preview. Reviewed metadata can be explicitly saved in the storage panel. No ARTEX connection, scan, or AI call. Severity and advice come from the file; not security validation."}</p>
+      <p className="text-xs" style={muted}>{id ? "Impor hanya membuat preview lokal. Metadata yang ditinjau dapat disimpan secara eksplisit di panel penyimpanan. Impor tidak memanggil AI atau melakukan pemindaian. Severity dan saran berasal dari file; bukan validasi keamanan." : "Import only creates a local preview. Reviewed metadata can be explicitly saved in the storage panel. Import does not scan or call AI. Severity and advice come from the file; not security validation."}</p>
       <label className="flex gap-2 items-start text-xs">
         <input type="checkbox" checked={reviewed} disabled={busy} onChange={e => setReviewed(e.target.checked)} className="mt-0.5" />
         <span>{id ? "Saya sudah memeriksa metadata: tanpa rahasia, data pribadi, atau HTTP mentah; aset dalam lingkup izin, atau data sintetis." : "I reviewed metadata: no secrets, personal data, or raw HTTP; authorized assets or synthetic data."}</span>
