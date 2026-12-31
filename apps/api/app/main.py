@@ -18,6 +18,7 @@ from app.routes.admin_evals import router as admin_evals_router
 from app.routes.admin_mcp import router as admin_mcp_router
 from app.routes.admin_providers import router as admin_providers_router
 from app.routes.api_keys import router as api_keys_router
+from app.routes.artex_preview import router as artex_preview_router
 from app.routes.artex_status import router as artex_status_router
 from app.routes.auth import router as auth_router
 from app.routes.chat import router as chat_router
@@ -161,6 +162,7 @@ def create_app() -> FastAPI:
     app.include_router(qa_runner_router)
     app.include_router(security_findings_router)
     app.include_router(artex_status_router)
+    app.include_router(artex_preview_router)
     app.include_router(guard_router)
     app.include_router(kb_router)
     return app

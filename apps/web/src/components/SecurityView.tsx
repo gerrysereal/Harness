@@ -5,6 +5,7 @@ import { StoredSecurityPanel } from "@/components/StoredSecurityPanel";
 import { ArtexStatusPanel } from "@/components/ArtexStatusPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, AuthResponse } from "@/lib/api";
+import { parseArtexInbox } from "@/lib/artex-preview";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 import { formatUtcTimestamp } from "@/lib/usage";
@@ -60,6 +61,7 @@ export function SecurityView() {
   const [error, setError] = useState(false);
   const [notice, setNotice] = useState(false);
   const [reviewed, setReviewed] = useState(false);
+  const [inboxNotice, setInboxNotice] = useState<"disabled" | "waiting" | "expired" | "loaded" | "error" | null>(null);
   const generation = useRef(0);
   const invalidate = useCallback(() => { generation.current++; }, []);
   const id = locale === "id";
@@ -103,6 +105,30 @@ export function SecurityView() {
       if (current === generation.current) setBusy(false);
     }
   };
+  const loadArtexPreview = async () => {
+    if (busy) return;
+    const current = ++generation.current;
+    setBusy(true);
+    setInboxNotice(null);
+    try {
+      const inbox = parseArtexInbox(await apiFetch<unknown>("/admin/security/artex/preview", { cache: "no-store" }));
+      if (current !== generation.current) return;
+      if (inbox.state === "disabled" || inbox.state === "waiting" || inbox.state === "expired") {
+        setInboxNotice(inbox.state);
+        return;
+      }
+      if (inbox.state !== "available") throw new Error("Invalid inbox");
+      setFindings(mergeSecurityFindings(findings, inbox.findings));
+      setReviewed(false);
+      setNotice(false);
+      setError(false);
+      setInboxNotice("loaded");
+    } catch {
+      if (current === generation.current) setInboxNotice("error");
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
+  };
   const clear = () => {
     generation.current++;
     setFindings([]);
@@ -110,6 +136,7 @@ export function SecurityView() {
     setNotice(false);
     setBusy(false);
     setReviewed(false);
+    setInboxNotice(null);
   };
 
   return <main className="mx-auto max-w-4xl px-5 py-8 space-y-5">
@@ -120,6 +147,21 @@ export function SecurityView() {
       <Link href="/" className="underline text-xs" style={accent}>{t.backToChat}</Link>
     </header>
     <ArtexStatusPanel locale={locale} />
+    <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
+      <h2 className="font-semibold">{id ? "Inbox metadata ARTEX" : "ARTEX metadata inbox"}</h2>
+      <p className="text-xs" style={muted}>{id
+        ? "Ambil satu batch metadata yang sudah dikirim operator dari VPS. Preview sementara di memori, dapat diambil selama 15 menit dan bisa hilang saat restart; bukan verifikasi temuan atau pemanggilan tool."
+        : "Load one metadata batch sent by the VPS operator. The in-memory inbox is readable for 15 minutes and may disappear on restart; no verification or tool calls."}</p>
+      <button type="button" className="ui-button ui-secondary text-xs" disabled={busy}
+        onClick={() => void loadArtexPreview()}>{id ? "Ambil preview ARTEX" : "Load ARTEX preview"}</button>
+      {inboxNotice && <p role={inboxNotice === "error" ? "alert" : "status"} className="text-xs" style={muted}>
+        {inboxNotice === "loaded" ? (id ? "Preview dimuat. Tinjau sebelum menyimpan; duplikat identik diabaikan." : "Preview loaded. Review before saving; identical duplicates ignored.")
+          : inboxNotice === "disabled" ? (id ? "Inbox belum diaktifkan untuk akun ini." : "Inbox is not enabled for this account.")
+          : inboxNotice === "waiting" ? (id ? "Menunggu metadata dari VPS." : "Waiting for metadata from VPS.")
+          : inboxNotice === "expired" ? (id ? "Preview kedaluwarsa. Kirim ulang metadata yang ditinjau." : "Preview expired. Resend reviewed metadata.")
+          : (id ? "Preview tidak dapat dimuat atau identitas konflik. Preview sebelumnya tidak berubah." : "Preview unavailable or conflicting identity. Existing preview unchanged.")}
+      </p>}
+    </section>
     <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
       <p>{id ? "Impor JSON yang sudah disanitasi dan dinormalisasi ke format Harness. Bukan ekspor ARTEX mentah." : "Import sanitized JSON normalized to the Harness format. Not a raw ARTEX export."}</p>
       <p className="text-xs" style={muted}>{id ? "Impor hanya membuat preview lokal. Metadata yang ditinjau dapat disimpan secara eksplisit di panel penyimpanan. Impor tidak memanggil AI atau melakukan pemindaian. Severity dan saran berasal dari file; bukan validasi keamanan." : "Import only creates a local preview. Reviewed metadata can be explicitly saved in the storage panel. Import does not scan or call AI. Severity and advice come from the file; not security validation."}</p>
