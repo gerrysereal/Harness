@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     auto_migrate: bool = False
     qa_runner_token: SecretStr = SecretStr("")
     qa_runner_projects: str = ""
+    artex_status_token: SecretStr = SecretStr("")
+    artex_status_owner_id: str = ""
 
     @property
     def async_database_url(self) -> str:

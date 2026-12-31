@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { StoredSecurityPanel } from "@/components/StoredSecurityPanel";
+import { ArtexStatusPanel } from "@/components/ArtexStatusPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, AuthResponse } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
@@ -118,6 +119,7 @@ export function SecurityView() {
       </p></div>
       <Link href="/" className="underline text-xs" style={accent}>{t.backToChat}</Link>
     </header>
+    <ArtexStatusPanel locale={locale} />
     <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
       <p>{id ? "Impor JSON yang sudah disanitasi dan dinormalisasi ke format Harness. Bukan ekspor ARTEX mentah." : "Import sanitized JSON normalized to the Harness format. Not a raw ARTEX export."}</p>
       <p className="text-xs" style={muted}>{id ? "Impor hanya membuat preview lokal. Metadata yang ditinjau dapat disimpan secara eksplisit di panel penyimpanan. Impor tidak memanggil AI atau melakukan pemindaian. Severity dan saran berasal dari file; bukan validasi keamanan." : "Import only creates a local preview. Reviewed metadata can be explicitly saved in the storage panel. Import does not scan or call AI. Severity and advice come from the file; not security validation."}</p>
