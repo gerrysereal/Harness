@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "format": "harness-security-preview",
+  "findings": [
+    {
+      "project": "synthetic-lab",
+      "source_instance": "demo-art-ex-metadata",
+      "finding_id": "config-001",
+      "provenance": "synthetic",
+      "severity": "medium",
+      "title": "Example configuration review",
+      "summary": "Synthetic example only: a hypothetical configuration lacks a documented security baseline. No real asset was tested.",
+      "remediation": "Review configuration against an approved security baseline and record a separate verification.",
+      "observed_at_utc": "2026-12-31T00:00:00Z"
+    }
+  ]
+}
