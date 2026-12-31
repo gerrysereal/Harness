@@ -10,7 +10,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.capacity.limits import (
     calculate_cost_usd,
@@ -678,6 +679,32 @@ async def execute_chat_completion(
     if route_dec:
         miss_headers["X-Harness-Route-Tier"] = route_dec.tier
 
+    # Return the request's preflight connection to the pool before waiting for
+    # the model queue or upstream. ORM objects stay loaded (expire_on_commit=False).
+    # A pool ping/recycle cannot protect a connection held through a long stream.
+    await db.commit()
+    usage_sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def persist_completion_usage(**values: Any) -> bool:
+        # The request session is no longer responsible for completion accounting.
+        # Get a fresh short transaction; never retry an ambiguous failed commit.
+        try:
+            async with usage_sessions() as usage_db:
+                await record_usage(usage_db, **values)
+        except SQLAlchemyError as exc:
+            logger.error(
+                "API usage persistence failed request_id=%s profile=%s "
+                "tokens_in=%s tokens_out=%s cached_tokens=%s error_type=%s",
+                completion_id,
+                api_profile,
+                values["tokens_in"],
+                values["tokens_out"],
+                values.get("cached_tokens", 0),
+                type(exc).__name__,
+            )
+            return False
+        return True
+
     if payload.stream:
 
         async def _sse_source() -> AsyncIterator[str]:
@@ -818,6 +845,106 @@ async def execute_chat_completion(
                     }
                     yield f"data: {json.dumps(tool_chunk, ensure_ascii=False)}\n\n"
                 status_label = "ok"
+            except Exception:
+                status_label = "error"
+                error_code = "gateway_error"
+                error_obj = {
+                    "error": {
+                        "message": "Completion gateway failed",
+                        "code": error_code,
+                        "request_id": completion_id,
+                    }
+                }
+                yield f"data: {json.dumps(error_obj)}\n\n"
+            finally:
+                ticket.release()
+                if ticket.granted:
+                    full_text = guard_output("".join(chunks))
+                    t_out = (
+                        tokens_out_reported
+                        if tokens_out_reported is not None
+                        else count_tokens("".join(chunks), model.id)
+                        + reason_est
+                        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
+                    )
+                    if status_label == "rejected":
+                        tokens_in = 0
+                        t_out = 0
+                    if cached_tokens > 0:
+                        response_cache.record_provider_cached(cached_tokens)
+                    if compact_saved and status_label == "ok":
+                        response_cache.record_compression_saved(compact_saved)
+                    log_failure(status_label, error_code, upstream_status)
+                    persisted = await persist_completion_usage(
+                        user_id=user.id,
+                        model_id=model.id,
+                        tokens_in=tokens_in,
+                        tokens_out=t_out,
+                        cached_tokens=cached_tokens,
+                        tokens_saved=(0 if compact_mode and status_label != "ok" else tokens_saved),
+                        cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
+                        cache_layer="provider" if cached_tokens > 0 else "none",
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                        status_label=status_label,
+                        source="api",
+                        usage_kind=(
+                            "rejected"
+                            if status_label == "rejected"
+                            else "reported"
+                            if input_reported and tokens_out_reported is not None
+                            else "mixed"
+                            if input_reported or tokens_out_reported is not None
+                            else "estimated"
+                        ),
+                        estimated_system_tokens=system_est,
+                        estimated_history_tokens=history_est,
+                        estimated_tool_tokens=tool_est,
+                        api_profile=api_profile,
+                        context_saved_estimate=compact_saved if compact_mode else None,
+                        error_code=error_code,
+                        upstream_status=upstream_status,
+                        request_id=completion_id,
+                    )
+                    if not persisted and status_label == "ok":
+                        status_label = "accounting_failed"
+                    elif (
+                        persisted
+                        and status_label == "ok"
+                        and full_text
+                        and cache_eligible
+                        and not calls
+                        and finish_reason == "stop"
+                    ):
+                        response_cache.put(
+                            cache_key,
+                            full_text,
+                            tokens_in,
+                            t_out,
+                            ttl_sec=opt_cfg.cache_ttl_sec,
+                        )
+                        if semantic_eligible:
+                            semantic_cache.put(
+                                model.id,
+                                effort_val,
+                                semantic_prompt,
+                                full_text,
+                                tokens_in,
+                                t_out,
+                                ttl_sec=opt_cfg.cache_ttl_sec,
+                                namespace=semantic_namespace,
+                            )
+
+            if status_label == "accounting_failed":
+                error_obj = {
+                    "error": {
+                        "message": "Completion usage could not be saved",
+                        "code": "usage_persist_failed",
+                        "request_id": completion_id,
+                    }
+                }
+                yield f"data: {json.dumps(error_obj)}\n\n"
+                return
+            if status_label == "ok":
                 final_obj = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -854,92 +981,6 @@ async def execute_chat_completion(
                     }
                     yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
-            except Exception:
-                status_label = "error"
-                error_code = "gateway_error"
-                error_obj = {
-                    "error": {
-                        "message": "Completion gateway failed",
-                        "code": error_code,
-                        "request_id": completion_id,
-                    }
-                }
-                yield f"data: {json.dumps(error_obj)}\n\n"
-            finally:
-                ticket.release()
-                if ticket.granted:
-                    full_text = guard_output("".join(chunks))
-                    t_out = (
-                        tokens_out_reported
-                        if tokens_out_reported is not None
-                        else count_tokens("".join(chunks), model.id)
-                        + reason_est
-                        + (count_tokens(json.dumps(calls), model.id) if calls else 0)
-                    )
-                    if (
-                        status_label == "ok"
-                        and full_text
-                        and cache_eligible
-                        and not calls
-                        and finish_reason == "stop"
-                    ):
-                        response_cache.put(
-                            cache_key,
-                            full_text,
-                            tokens_in,
-                            t_out,
-                            ttl_sec=opt_cfg.cache_ttl_sec,
-                        )
-                        if semantic_eligible:
-                            semantic_cache.put(
-                                model.id,
-                                effort_val,
-                                semantic_prompt,
-                                full_text,
-                                tokens_in,
-                                t_out,
-                                ttl_sec=opt_cfg.cache_ttl_sec,
-                                namespace=semantic_namespace,
-                            )
-                    if status_label == "rejected":
-                        tokens_in = 0
-                        t_out = 0
-                    if cached_tokens > 0:
-                        response_cache.record_provider_cached(cached_tokens)
-                    if compact_saved and status_label == "ok":
-                        response_cache.record_compression_saved(compact_saved)
-                    log_failure(status_label, error_code, upstream_status)
-                    await record_usage(
-                        db,
-                        user_id=user.id,
-                        model_id=model.id,
-                        tokens_in=tokens_in,
-                        tokens_out=t_out,
-                        cached_tokens=cached_tokens,
-                        tokens_saved=(0 if compact_mode and status_label != "ok" else tokens_saved),
-                        cost_usd=calculate_cost_usd(model, tokens_in, cached_tokens, t_out),
-                        cache_layer="provider" if cached_tokens > 0 else "none",
-                        latency_ms=int((time.monotonic() - started) * 1000),
-                        status_label=status_label,
-                        source="api",
-                        usage_kind=(
-                            "rejected"
-                            if status_label == "rejected"
-                            else "reported"
-                            if input_reported and tokens_out_reported is not None
-                            else "mixed"
-                            if input_reported or tokens_out_reported is not None
-                            else "estimated"
-                        ),
-                        estimated_system_tokens=system_est,
-                        estimated_history_tokens=history_est,
-                        estimated_tool_tokens=tool_est,
-                        api_profile=api_profile,
-                        context_saved_estimate=compact_saved if compact_mode else None,
-                        error_code=error_code,
-                        upstream_status=upstream_status,
-                        request_id=completion_id,
-                    )
 
         wrapped = stream_with_keepalive(_sse_source(), request, get_settings().sse_keepalive_sec)
         return StreamingResponse(
@@ -1058,8 +1099,7 @@ async def execute_chat_completion(
             if compact_saved and status_label == "ok":
                 response_cache.record_compression_saved(compact_saved)
             log_failure(status_label, error_code, upstream_status)
-            await record_usage(
-                db,
+            persisted = await persist_completion_usage(
                 user_id=user.id,
                 model_id=model.id,
                 tokens_in=tokens_in,
@@ -1089,6 +1129,12 @@ async def execute_chat_completion(
                 upstream_status=upstream_status,
                 request_id=completion_id,
             )
+            if not persisted and status_label == "ok":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Completion usage could not be saved",
+                    headers=error_headers("usage_persist_failed"),
+                )
 
     content = "".join(chunks)
     content = guard_output(content)
