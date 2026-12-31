@@ -115,3 +115,70 @@ fake production findings. Persistence, deduplication, conflict detection,
 account isolation, explicit deletion and cascade are exercised in automated
 fixtures. Actual saved data requires an existing authorized, operator-reviewed
 finding; no need to create one merely to test the production path.
+
+## Phase 4: optional, tool-free finding analysis
+
+Only administrator-owned, explicitly reviewed **stored** findings can be selected.
+Choose a configured model (built-in or own BYOK, never automatic model routing).
+Click Preview input to inspect the exact JSON metadata and deterministic token
+estimates **without a model call**. The preview shows system, finding, tool
+and total local estimates and the existing configured maximum output. The
+metadata includes the title, severity claim, summary, remediation claim and
+observed UTC. Source/project/finding IDs, full ARTEX reports, raw HTTP, chat
+history and tool schemas are not sent. Identifiers scope the local cache, not
+the provider data. No meaningful reviewed text is silently truncated.
+
+Known injection, secret and PII patterns are rejected before submission. The
+fixed system message treats JSON as untrusted data and requests defensive risk
+explanation, missing evidence, remediation and non-invasive verification only.
+Detection is incomplete, so the operator must review the metadata and explicitly
+agree to send it to the selected model provider. The real call uses the
+existing API completion pipeline, capacity/rate/quota/cost checks, guard, model
+context and max-output configuration, and usage accounting. It uses a fixed
+low temperature and permits only exact response cache hits for matching user,
+finding identity, model configuration and prompt; similarity cache is disabled.
+No new arbitrary output ceiling, tool access, agent loop, model substitution or
+automatic task/retry is introduced by this feature. An existing provider
+compatibility probe can still occur in the shared transport. Provider errors
+can still consume tokens; never infer they are free. Output is displayed as
+plain text, not executed; no finding status or collection is updated.
+
+No database migration. The admin routes are POST
+`/admin/security/findings/analysis/preview` and POST
+`/admin/security/findings/analysis`. Both use CSRF and account scope; execution
+also requires capacity admission, explicit confirmation and matching preview
+fingerprint for selected model, record and collection revision. The preview
+estimate is not an invoice, and the actual request may be rejected or limited
+by the existing daily quota/model/context/USD budget. Cache results and gateway
+usage counts are shown separately. A real provider call is optional.
+
+Offline tests mock the provider and verify 0 calls in preview, one inference for
+unchanged exact cacheable input, a cache HIT on repetition, a MISS for different
+finding identity, no tools, no unauthorized calls, guard rejection and existing
+quota checks. No live finding need be created for verification. On production,
+confirm the authenticated analysis panel appears with its empty-state notice
+until there is an actual authorized, reviewed stored finding. Do not save or
+relabel the synthetic demo. No live task or provider call is required.
+
+### Native ARTEX token efficiency is a distinct problem
+
+An ARTEX-native chat or agent has its own system prompt, history and tool schema.
+The new finding analysis path does **not** intercept those requests or claim
+to shrink them. First identify whether the request used Harness or a direct
+provider: compare the exact request period in Usage, model and API profile
+using a dedicated API key (do not share key values). Review only numeric
+telemetry: estimated system/history/tool/input tokens, provider-reported input
+and output if present, cached input tokens, and request status/ID. Do not
+export raw LLM recordings, which may contain secrets or target evidence.
+An aggregate provider total cannot establish prompt injection, tool overhead,
+or cache effectiveness on its own.
+
+The existing standard versus Compact profile is opt-in and currently recognizes
+specific repeated coding-agent context; do not assume the same reduction for
+ARTEX. Preserve system instructions, tool definitions and message ordering
+where they are semantically required. Optimize the read-only reporting workflow
+by keeping stable prompts, selecting only the relevant reviewed metadata, using
+one call with no conversational history or tool schema, and using exact hits
+only when evidence matches. Measure provider-reported tokens and cache read
+separately from local estimates; no paid repeat benchmark or unrestricted
+agent execution is necessary.
