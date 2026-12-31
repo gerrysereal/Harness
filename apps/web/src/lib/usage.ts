@@ -47,6 +47,19 @@ export interface ProfileUsageItem {
   usage_kind_tokens: Record<string, number>;
 }
 
+export interface GatewayDiagnosticItem {
+  kind: "local_rejection" | "accounting_uncertain";
+  request_id: string;
+  code: string;
+  route: string;
+  http_status: number | null;
+  tokens_in: number;
+  tokens_out: number;
+  cached_tokens: number;
+  usage_kind: string;
+  created_at: string;
+}
+
 export interface UserUsageSummary {
   today_tokens_used: number;
   daily_token_quota: number;
@@ -63,6 +76,7 @@ export interface UserUsageSummary {
   today_zero_cost_tokens?: number;
   by_model: ModelUsageItem[];
   recent: UsageLogItem[];
+  gateway_diagnostics?: GatewayDiagnosticItem[];
   today_by_model?: ModelUsageItem[];
   today_by_profile?: ProfileUsageItem[];
   quota_window_start?: string;

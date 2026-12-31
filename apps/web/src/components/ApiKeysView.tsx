@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { FormEvent, useEffect, useState } from "react";
 
+import { ModelCatalogStatus } from "@/components/ModelCatalogStatus";
 import { ApiKeyCreated, ApiKeyItem, maskKeyPrefix } from "@/lib/admin";
 import { AuthResponse, apiFetch, chatApiBaseUrls } from "@/lib/api";
 import { Locale, getMessages } from "@/lib/i18n";
@@ -129,6 +130,7 @@ export function ApiKeysView() {
           ))}
         </div>
       </section>
+      <ModelCatalogStatus locale={locale} />
       <section className="space-y-3">
         <h2 className="text-sm font-semibold">{id ? "Kelola kunci" : "Manage keys"}</h2>
         <form onSubmit={onCreate} className="flex flex-wrap gap-2">

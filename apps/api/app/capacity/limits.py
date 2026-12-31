@@ -4,10 +4,11 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.capacity.diagnostics import record_local_rejection
 from app.config import get_settings
 from app.models import ModelConfig, UsageLog, User
 from app.security.api_keys import get_api_key_user
@@ -38,9 +39,18 @@ async def chat_capacity_slot(user_id: uuid.UUID) -> AsyncIterator[None]:
         _inflight_users.discard(user_id)
 
 
-async def get_capacity_api_user(user: User = Depends(get_api_key_user)) -> AsyncIterator[User]:
-    async with chat_capacity_slot(user.id):
-        yield user
+async def get_capacity_api_user(
+    request: Request, user: User = Depends(get_api_key_user)
+) -> AsyncIterator[User]:
+    admitted = False
+    try:
+        async with chat_capacity_slot(user.id):
+            admitted = True
+            yield user
+    except HTTPException as exc:
+        if not admitted:
+            record_local_rejection(request, user.id, exc)
+        raise
 
 
 async def get_capacity_auth(

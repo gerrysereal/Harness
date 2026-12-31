@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -68,6 +69,19 @@ class ProfileUsageSummary(BaseModel):
     usage_kind_tokens: dict[str, int] = Field(default_factory=dict)
 
 
+class GatewayDiagnostic(BaseModel):
+    kind: Literal["local_rejection", "accounting_uncertain"]
+    request_id: str
+    code: str
+    route: str
+    http_status: int | None
+    tokens_in: int
+    tokens_out: int
+    cached_tokens: int
+    usage_kind: str
+    created_at: datetime
+
+
 class UserUsageSummary(BaseModel):
     today_tokens_used: int
     daily_token_quota: int
@@ -84,6 +98,7 @@ class UserUsageSummary(BaseModel):
     today_zero_cost_tokens: int = 0
     by_model: list[ModelUsageSummary]
     recent: list[UsageLogOut]
+    gateway_diagnostics: list[GatewayDiagnostic] = Field(default_factory=list)
     today_by_source: list[SourceUsageSummary] = Field(default_factory=list)
     today_by_model: list[ModelUsageSummary] = Field(default_factory=list)
     today_usage_kind_tokens: dict[str, int] = Field(default_factory=dict)

@@ -9,6 +9,7 @@ import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 import { UserUsageSummary, formatLatencyMs, formatUsd, formatUtcTimestamp, quotaPercent } from "@/lib/usage";
 
+import { GatewayDiagnostics } from "@/components/GatewayDiagnostics";
 import { UsageProfileBreakdown } from "./UsageProfileBreakdown";
 
 export function UsageView() {
@@ -175,6 +176,7 @@ export function UsageView() {
       </section>
 
       <UsageProfileBreakdown profiles={data.today_by_profile} locale={locale} />
+      <GatewayDiagnostics items={data.gateway_diagnostics} locale={locale} />
 
       <section
         className="rounded-[var(--radius-md)] border p-4"
