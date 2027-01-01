@@ -46,15 +46,16 @@ export function QaHistoryResults({ data, locale }: { data: QaHistory; locale: Lo
       : (id ? "Tidak ada kegagalan teramati dalam riwayat ini." : "No failures observed in this history.")}</p> :
       <div className="max-h-96 overflow-auto space-y-2">
         {data.findings.map((f) => <article className="rounded-md border p-2 space-y-1" style={{ borderColor: "var(--border)" }}
-          key={f.check_id + ":" + f.expected_status}>
+          key={f.check_id + ":" + f.expected_status + ":" + (f.last_failure.header_policy ?? "")}>
           <div className="flex flex-wrap justify-between gap-2">
-            <span className="font-mono">{f.check_id} · HTTP {f.expected_status}</span>
+            <span className="font-mono">{f.check_id} · HTTP {f.expected_status}{f.last_failure.header_policy && " · " + f.last_failure.header_policy}</span>
             <span style={{ color: f.status === "open" ? "var(--danger)" : "var(--ok)" }}>
               {f.status === "open" ? "Open" : "Retest passed"}
             </span>
           </div>
           <p style={muted}>{f.regression ? (id ? "Regresi teramati" : "Observed regression") : (id ? "Belum ada bukti lulus sebelumnya" : "No earlier pass in retained evidence")} · {f.failure_count} {id ? "kegagalan" : "failures"}</p>
           <p className="font-mono">{f.last_failure.outcome} · {f.last_failure.code} · HTTP {f.last_failure.actual_status ?? "—"}/{f.expected_status}</p>
+          {f.last_failure.header_issues?.length ? <p className="font-mono">{f.last_failure.header_issues.join(" · ")}</p> : null}
           <p style={muted}>{id ? "Gagal pertama" : "First failure"}: {stamp(f.first_failure_at)} · {id ? "Gagal terakhir" : "Last failure"}: {stamp(f.last_failure_at)}</p>
           <p className="font-mono break-all" style={muted}>Run {f.last_failure_run_id}</p>
           {f.retested_at && <p style={muted}>{id ? "Lulus retest" : "Passed retest"}: {stamp(f.retested_at)}</p>}
@@ -74,7 +75,7 @@ export function QaHistoryResults({ data, locale }: { data: QaHistory; locale: Lo
               {" · "}{checks.filter((c) => c.outcome === "failed").length} failed · {checks.filter((c) => c.outcome === "error").length} error
             </summary>
             <p className="font-mono break-all mt-2" style={muted}>Run {row.report.run_id}</p>
-            {checks.map((c) => <p key={c.check_id} className="font-mono mt-1">{c.check_id}: {c.outcome} · HTTP {c.actual_status ?? "—"}/{c.expected_status} · {c.code} · {c.latency_ms} ms</p>)}
+            {checks.map((c) => <p key={c.check_id} className="font-mono mt-1">{c.check_id}: {c.outcome} · HTTP {c.actual_status ?? "—"}/{c.expected_status} · {c.code} · {c.latency_ms} ms{c.header_policy && " · " + c.header_policy}{c.header_issues?.length ? " · " + c.header_issues.join(" · ") : ""}</p>)}
           </details>;
         })}
       </div>}

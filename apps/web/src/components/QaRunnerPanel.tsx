@@ -13,6 +13,8 @@ export type Check = {
   expected_status: number;
   actual_status: number | null;
   latency_ms: number;
+  header_policy?: "api-security-v1" | null;
+  header_issues?: string[];
 };
 export type Report = {
   received_at: string;
@@ -61,7 +63,7 @@ export function QaRunnerResults({ data, locale }: { data: Summary; locale: Local
                 <td className="p-2" style={{ color: c.outcome === "passed" ? "var(--ok)" : "var(--danger)" }}>{c.outcome}</td>
                 <td className="p-2 font-mono">{c.actual_status ?? "—"} / {c.expected_status}</td>
                 <td className="p-2">{c.latency_ms}</td>
-                <td className="p-2 font-mono">{c.code}</td>
+                <td className="p-2 font-mono">{c.code}{c.header_policy && <div className="mt-1">{c.header_policy}</div>}{c.header_issues?.map(issue => <div className="mt-1" key={issue}>{issue}</div>)}</td>
               </tr>)}</tbody>
             </table>
           </div>
@@ -96,8 +98,8 @@ export function QaRunnerPanel({ refresh, locale }: { refresh: number; locale: Lo
   return <section className="rounded-lg border p-4 space-y-3" style={{ background: "var(--surface)", borderColor: "var(--border)" }}>
     <h2 className="text-sm font-medium">QA Runner · {id ? "regresi API" : "API regression"}</h2>
     <p className="text-xs" style={muted}>
-      {id ? "Laporan terakhir dari worker terdaftar. Pemeriksaan kontrak GET saja; bukan pemindaian keamanan. Refresh untuk melihat laporan terbaru."
-        : "Latest reports from the configured worker. GET contract checks only; not a security scan. Refresh for latest evidence."}
+      {id ? "Laporan terakhir dari worker terdaftar. Pemeriksaan kontrak GET dan baseline header opsional; bukan pemindaian keamanan. Refresh untuk melihat laporan terbaru."
+        : "Latest reports from the configured worker. GET contracts and optional header baseline; not a security scan. Refresh for latest evidence."}
     </p>
     {loading && <p className="text-xs" style={muted}>{id ? "Memuat…" : "Loading…"}</p>}
     {error && <p role="alert" className="text-xs" style={{ color: "var(--danger)" }}>{id ? "Laporan tidak tersedia; data sebelumnya mungkin kedaluwarsa." : "Report unavailable; previous data may be stale."}</p>}

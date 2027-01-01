@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.schemas.qa_runner import (
     MAX_CHECKS,
+    HeaderIssue,
+    HeaderPolicy,
     HttpStatus,
     ProjectId,
     QaCheckResult,
@@ -51,10 +53,15 @@ class CheckConfig(BaseModel):
     expected_status: HttpStatus = 200
     json_key: str | None = Field(default=None, max_length=64)
     json_value: str | None = Field(default=None, max_length=120)
+    header_policy: HeaderPolicy | None = None
 
     @model_validator(mode="after")
     def validate_check(self) -> CheckConfig:
         self.url = checked_url(self.url)
+        if self.header_policy is not None and (
+            self.json_key is not None or self.json_value is not None
+        ):
+            raise ValueError("Use distinct check IDs for JSON and header policy")
         if (self.json_key is None) != (self.json_value is None):
             raise ValueError("Give both JSON key and value")
         if self.json_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.json_key):
@@ -90,6 +97,34 @@ def new_transport() -> httpx.AsyncBaseTransport:
     return PublicOnlyTransport(https_only=True)
 
 
+def header_policy_issues(headers: httpx.Headers) -> list[HeaderIssue]:
+    """Fixed API baseline contract, not vulnerability validation. Never return raw headers."""
+    issues: list[HeaderIssue] = []
+    csp = headers.get_list("content-security-policy")
+    if not csp or any(not value.strip() for value in csp):
+        issues.append("csp_missing")
+    nosniff = headers.get_list("x-content-type-options")
+    if not nosniff or any(value.strip().lower() != "nosniff" for value in nosniff):
+        issues.append("nosniff_missing_or_mismatch")
+    hsts = headers.get_list("strict-transport-security")
+    def positive_max_age(value: str) -> bool:
+        ages = [
+            part.strip() for part in value.split(";")
+            if re.match(r"max-age(?:\s*=|\s*$)", part.strip(), re.I)
+        ]
+        return len(ages) == 1 and bool(
+            re.fullmatch(r"max-age\s*=\s*0*[1-9][0-9]*", ages[0], re.I)
+        )
+    if not hsts or any(not positive_max_age(value) for value in hsts):
+        issues.append("hsts_missing_or_mismatch")
+    frame = headers.get_list("x-frame-options")
+    # Conflicting duplicate frame directives are not an unambiguous contract.
+    frame_values = {value.strip().lower() for value in frame}
+    if len(frame_values) != 1 or not frame_values <= {"deny", "sameorigin"}:
+        issues.append("frame_options_missing_or_mismatch")
+    return issues
+
+
 async def run_check(
     check: CheckConfig, transport: httpx.AsyncBaseTransport | None = None
 ) -> QaCheckResult:
@@ -97,6 +132,7 @@ async def run_check(
     actual: int | None = None
     outcome: str = "error"
     code: str = "network_error"
+    issues: list[HeaderIssue] = []
     try:
         async with asyncio.timeout(CHECK_DEADLINE):
             async with httpx.AsyncClient(
@@ -110,6 +146,11 @@ async def run_check(
                     actual = response.status_code
                     if actual != check.expected_status:
                         outcome, code = "failed", "status_mismatch"
+                    elif check.header_policy is not None:
+                        issues = header_policy_issues(response.headers)
+                        outcome, code = (
+                            ("failed", "header_policy_mismatch") if issues else ("passed", "ok")
+                        )
                     elif check.json_key is None:
                         outcome, code = "passed", "ok"
                     else:
@@ -144,6 +185,8 @@ async def run_check(
             expected_status=check.expected_status,
             actual_status=actual,
             latency_ms=min(60000, round((time.monotonic() - start) * 1000)),
+            header_policy=check.header_policy,
+            header_issues=issues if code == "header_policy_mismatch" else [],
         )
     )
 

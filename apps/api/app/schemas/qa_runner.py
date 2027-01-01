@@ -10,6 +10,11 @@ HttpStatus = Annotated[int, Field(strict=True, ge=100, le=599)]
 MAX_REPORT_BYTES = 32 * 1024
 MAX_PROJECTS = 20
 MAX_CHECKS = 6
+HeaderPolicy = Literal["api-security-v1"]
+HeaderIssue = Literal[
+    "csp_missing", "nosniff_missing_or_mismatch", "hsts_missing_or_mismatch",
+    "frame_options_missing_or_mismatch",
+]
 
 
 class QaCheckResult(BaseModel):
@@ -22,6 +27,7 @@ class QaCheckResult(BaseModel):
         "status_mismatch",
         "value_mismatch",
         "invalid_body",
+        "header_policy_mismatch",
         "timeout",
         "network_error",
         "blocked_target",
@@ -29,14 +35,27 @@ class QaCheckResult(BaseModel):
     expected_status: HttpStatus
     actual_status: HttpStatus | None = None
     latency_ms: int = Field(strict=True, ge=0, le=60000)
+    header_policy: HeaderPolicy | None = None
+    header_issues: list[HeaderIssue] = Field(default_factory=list, max_length=4)
 
     @model_validator(mode="after")
     def validate_result(self) -> "QaCheckResult":
+        if len(set(self.header_issues)) != len(self.header_issues):
+            raise ValueError("Duplicate header issues")
+        if self.code == "header_policy_mismatch":
+            if self.header_policy is None or not self.header_issues:
+                raise ValueError("Missing header policy evidence")
+        elif self.header_issues:
+            raise ValueError("Unexpected header policy evidence")
+        if self.header_policy is not None and self.code in ("value_mismatch", "invalid_body"):
+            raise ValueError("Header policy cannot have JSON failure")
         if self.outcome == "passed":
             if self.code != "ok" or self.actual_status != self.expected_status:
                 raise ValueError("Invalid passing check")
         elif self.outcome == "failed":
-            if self.code not in ("status_mismatch", "value_mismatch", "invalid_body"):
+            if self.code not in (
+                "status_mismatch", "value_mismatch", "invalid_body", "header_policy_mismatch",
+            ):
                 raise ValueError("Invalid failed check")
             if self.actual_status is None:
                 raise ValueError("Missing HTTP status")
