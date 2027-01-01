@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     artex_findings_token: SecretStr = SecretStr("")
     artex_findings_project: str = ""
     artex_findings_source_instance: str = ""
+    artex_findings_registry_enabled: bool = False
 
     @property
     def async_database_url(self) -> str:

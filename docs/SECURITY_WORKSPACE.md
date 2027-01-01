@@ -285,3 +285,37 @@ It is not a durable queue; restarts and multiple workers may lose the batch.
 Review and save before replacing it; a stale or missing inbox is not proof that
 there are no findings. Limits: 64 KiB, 100 records, 10 seconds between accepted
 uploads. Separate token rotation and scope changes invalidate the old receipt.
+
+### Project Registry (connector phase 3)
+
+The registry controls **only the intake of reviewed metadata labels**; it has
+no target addresses, scan configuration, job execution, model calls or network
+access. An operator's registration is an intake consent claim, not verification
+of authorization to test an asset. Keep ARTEX private and independently scoped.
+
+Migration `0018_security_projects` adds owner-scoped records with a DB-enforced
+20-label cap, unique project/source pair, provenance, timestamp and immutable ID.
+Account export includes the registry; account deletion cascades. Only the
+configured connector owner can list/add/remove entries; writes require the
+existing session and CSRF token. Source instance remains fixed by the VPS config.
+Removing a registration revokes future inbox deliveries and access to its pending
+receipt, but does not erase previously loaded browser previews or saved findings.
+
+Existing deployments remain in legacy ENV mode by default. After backing up the
+database and deploying both services:
+
+1. Open Security Workspace and register `synthetic-lab` with Synthetic/demo provenance.
+   In legacy mode labels can be prepared without impacting existing delivery.
+2. Set `ARTEX_FINDINGS_REGISTRY_ENABLED=true` on the backend and rebuild/redeploy
+   once. Keep the distinct token, admin UUID and configured source instance.
+   The legacy project ENV is ignored while registry mode is enabled; no fallback.
+3. Update the standalone `artex_findings_sync.py` sender to this release so it
+   includes the explicit project label header. Repeat the synthetic transfer
+   above; the dashboard must load the demo preview but refuse persistence.
+4. Revoke the demo label; later deliveries for that label must be rejected.
+   Register labels from the dashboard without changing project ENV again.
+   Only use explicitly reviewed defensive metadata, not raw findings or traffic.
+
+The same one-batch process-local inbox, TTL, upload size and review-before-save
+semantics apply across all registered projects. The sender never accesses the
+ARTEX API. Multiple workers and restarts can lose the pending preview.

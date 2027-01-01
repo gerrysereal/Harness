@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { StoredSecurityPanel } from "@/components/StoredSecurityPanel";
+import { ArtexProjectRegistry } from "@/components/ArtexProjectRegistry";
 import { ArtexStatusPanel } from "@/components/ArtexStatusPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, AuthResponse } from "@/lib/api";
@@ -147,6 +148,7 @@ export function SecurityView() {
       <Link href="/" className="underline text-xs" style={accent}>{t.backToChat}</Link>
     </header>
     <ArtexStatusPanel locale={locale} />
+    <ArtexProjectRegistry locale={locale} csrf={csrf} />
     <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
       <h2 className="font-semibold">{id ? "Inbox metadata ARTEX" : "ARTEX metadata inbox"}</h2>
       <p className="text-xs" style={muted}>{id

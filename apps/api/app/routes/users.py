@@ -7,7 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.capacity.diagnostics import clear_user_diagnostics, recent_diagnostics
 from app.db import get_db
 from app.files.storage import resolve_user_storage_path
-from app.models import Conversation, Message, SecurityFindingCollection, UploadedFile, UsageLog
+from app.models import (
+    Conversation,
+    Message,
+    SecurityFindingCollection,
+    SecurityProject,
+    UploadedFile,
+    UsageLog,
+)
 from app.schemas.auth import UserPublic, UserUpdateRequest
 from app.schemas.conversation import ConversationOut, MessageOut
 from app.schemas.files import FileOut
@@ -69,7 +76,15 @@ async def export_my_data(
         )
     ).all()
     collection = await db.get(SecurityFindingCollection, auth.user.id)
+    projects = (await db.scalars(select(SecurityProject).where(
+        SecurityProject.user_id == auth.user.id,
+    ).order_by(SecurityProject.slot))).all()
     return {
+        "security_projects": [
+            {"id": str(p.id), "project": p.project, "source_instance": p.source_instance,
+             "provenance": p.provenance, "created_at": p.created_at}
+            for p in projects
+        ],
         "security_findings": (
             finding_list.validate_json(collection.findings_json) if collection else []
         ),
