@@ -117,7 +117,10 @@ def send_preview(url: str, token: str, raw: bytes, project: str, source: str) ->
         preview = validate_preview(raw, project, source)
         request = Request(
             url, method="POST", data=json.dumps(preview, separators=(",", ":")).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                "X-Harness-Project": project,
+            },
         )
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=10) as response:
             return bool(response.status == 202)

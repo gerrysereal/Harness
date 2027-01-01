@@ -9,6 +9,7 @@ from app.models.model_config import ModelConfig
 from app.models.provider import ModelProvider
 from app.models.qa_runner import QaRunnerHistory, QaRunnerLatest
 from app.models.security_finding import SecurityFindingCollection
+from app.models.security_project import SecurityProject
 from app.models.setting import AppSetting
 from app.models.usage import UsageLog
 from app.models.user import User, UserSession
@@ -32,6 +33,7 @@ __all__ = [
     "QaRunnerHistory",
     "QaRunnerLatest",
     "SecurityFindingCollection",
+    "SecurityProject",
     "UploadedFile",
     "UsageLog",
     "User",
