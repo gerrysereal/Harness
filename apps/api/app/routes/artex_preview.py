@@ -1,10 +1,10 @@
-"""One bounded, expiring metadata preview inbox. No ARTEX API access or preview persistence."""
+"""Bounded, per-project metadata inboxes. No ARTEX API access or preview persistence."""
 
 import asyncio
 import hashlib
 import secrets
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -24,6 +24,7 @@ from app.security.deps import require_admin, require_admin_csrf
 router = APIRouter(tags=["artex-preview"])
 TTL_SECONDS = 900
 MIN_INTERVAL_SECONDS = 10
+MAX_INBOX_PROJECTS = 20
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,7 @@ class Scope:
 class Receipt:
     scope: Scope
     received_at: datetime
-    preview: dict[str, Any]
+    preview: dict[str, Any] | None
     grant_id: uuid.UUID | None = None
 
 
@@ -48,7 +49,20 @@ class PreviewInbox(BaseModel):
     preview: dict[str, Any] | None = None
 
 
-_latest: Receipt | None = None
+class InboxEntry(BaseModel):
+    project: str
+    state: Literal["waiting", "available", "expired"]
+    received_at: datetime | None = None
+    count: int = 0
+
+
+class InboxList(BaseModel):
+    mode: Literal["disabled", "legacy", "registry"]
+    projects: list[InboxEntry] = Field(default_factory=list)
+
+
+_receipts: dict[str, Receipt] = {}
+_last_accepted: tuple[Scope, datetime] | None = None
 
 
 def _config() -> tuple[Scope, str] | None:
@@ -76,43 +90,67 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _prune(scope: Scope | None) -> Receipt | None:
-    global _latest
-    if _latest is not None and (
-        _latest.scope != scope
-        or _now() - _latest.received_at >= timedelta(seconds=TTL_SECONDS)
-    ):
-        previous = _latest
-        _latest = None
-        return previous if previous.scope == scope else None
-    return None
+async def _grants(db: AsyncSession, scope: Scope) -> dict[str, uuid.UUID | None]:
+    if scope.project is not None:
+        return {scope.project: None}
+    rows = (await db.scalars(select(SecurityProject).where(
+        SecurityProject.user_id == scope.owner,
+        SecurityProject.source_instance == scope.source,
+    ).order_by(SecurityProject.slot))).all()
+    return {row.project: row.id for row in rows}
+
+
+def _prune(scope: Scope | None, grants: dict[str, uuid.UUID | None]) -> None:
+    global _last_accepted
+    now = _now()
+    if _last_accepted is not None and _last_accepted[0] != scope:
+        _last_accepted = None
+    for project, receipt in list(_receipts.items()):
+        if receipt.scope != scope or project not in grants or receipt.grant_id != grants[project]:
+            del _receipts[project]
+        elif (
+            receipt.preview is not None
+            and now - receipt.received_at >= timedelta(seconds=TTL_SECONDS)
+        ):
+            # Retain only a timestamp for the expired state, not the metadata payload.
+            _receipts[project] = replace(receipt, preview=None)
 
 
 def _rate_limit(scope: Scope) -> None:
     if (
-        _latest and _latest.scope == scope
-        and _now() - _latest.received_at < timedelta(seconds=MIN_INTERVAL_SECONDS)
+        _last_accepted is not None and _last_accepted[0] == scope
+        and _now() - _last_accepted[1] < timedelta(seconds=MIN_INTERVAL_SECONDS)
     ):
         raise HTTPException(429, "Preview sent too recently", headers={"Retry-After": "10"})
+
+
+def _entry(project: str) -> InboxEntry:
+    receipt = _receipts.get(project)
+    if receipt is None:
+        return InboxEntry(project=project, state="waiting")
+    if receipt.preview is None:
+        return InboxEntry(project=project, state="expired", received_at=receipt.received_at)
+    return InboxEntry(
+        project=project, state="available", received_at=receipt.received_at,
+        count=len(receipt.preview["findings"]),
+    )
 
 
 @router.post("/security/artex/preview", status_code=202)
 async def ingest_preview(
     request: Request, response: Response, db: AsyncSession = Depends(get_db),
 ) -> dict[str, bool]:
-    global _latest
+    global _last_accepted
     response.headers["Cache-Control"] = "no-store"
     config = _config()
     if config is None:
-        _prune(None)
+        _prune(None, {})
         raise HTTPException(404, "ARTEX preview connector disabled")
     scope, token = config
     if not secrets.compare_digest(
         request.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()
     ):
         raise HTTPException(401, "Invalid connector credentials")
-    _prune(scope)
-    _rate_limit(scope)
     project = scope.project or request.headers.get("X-Harness-Project", "")
     if not IDENTIFIER.fullmatch(project):
         raise HTTPException(422, "Registered project label required")
@@ -144,46 +182,71 @@ async def ingest_preview(
         if grant is None or grant.provenance != preview["findings"][0]["provenance"]:
             raise HTTPException(403, "Metadata project not registered for this provenance")
         grant_id = grant.id
-    if _config() != config:
+    grants = await _grants(db, scope)
+    if _config() != config or project not in grants or grants[project] != grant_id:
         raise HTTPException(409, "Connector configuration changed")
+    _prune(scope, grants)
     _rate_limit(scope)
-    _latest = Receipt(scope, _now(), preview, grant_id)
+    if project not in _receipts and len(_receipts) >= MAX_INBOX_PROJECTS:
+        raise HTTPException(409, "Inbox capacity reached")
+    now = _now()
+    _receipts[project] = Receipt(scope, now, preview, grant_id)
+    _last_accepted = (scope, now)
     return {"accepted": True}
 
 
 @router.get("/admin/security/artex/preview", response_model=PreviewInbox)
 async def get_preview(
     response: Response, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db),
+    project: str | None = None,
 ) -> PreviewInbox:
-    global _latest
     response.headers["Cache-Control"] = "private, no-store"
     config = _config()
     if config is None:
-        _prune(None)
+        _prune(None, {})
         return PreviewInbox(state="disabled")
     scope, _ = config
     if admin.id != scope.owner:
         return PreviewInbox(state="disabled")
-    expired = _prune(scope)
-    if expired is not None:
-        return PreviewInbox(state="expired", received_at=expired.received_at)
-    if _latest is None:
+    grants = await _grants(db, scope)
+    if _config() != config:
         return PreviewInbox(state="waiting")
-    receipt = _latest
-    if receipt.grant_id is not None:
-        grant = await db.get(SecurityProject, receipt.grant_id)
-        if (
-            grant is None or grant.user_id != scope.owner or grant.source_instance != scope.source
-            or grant.project != receipt.preview["findings"][0]["project"]
-            or grant.provenance != receipt.preview["findings"][0]["provenance"]
-        ):
-            if _latest is receipt:
-                _latest = None
-            return PreviewInbox(state="waiting")
-        if (_latest is not receipt or _config() != config
-                or _now() - receipt.received_at >= timedelta(seconds=TTL_SECONDS)):
-            return PreviewInbox(state="waiting")
+    _prune(scope, grants)
+    if project is None:
+        # Compatibility for the old single-inbox client; new clients select a project.
+        project = scope.project or max(
+            _receipts, key=lambda label: _receipts[label].received_at, default=None,
+        )
+    if project is None or project not in grants:
+        return PreviewInbox(state="waiting")
+    receipt = _receipts.get(project)
+    if receipt is None:
+        return PreviewInbox(state="waiting")
+    if receipt.preview is None:
+        return PreviewInbox(state="expired", received_at=receipt.received_at)
     return PreviewInbox(state="available", received_at=receipt.received_at, preview=receipt.preview)
+
+
+@router.get("/admin/security/artex/inbox", response_model=InboxList)
+async def list_inbox(
+    response: Response, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db),
+) -> InboxList:
+    response.headers["Cache-Control"] = "private, no-store"
+    config = _config()
+    if config is None:
+        _prune(None, {})
+        return InboxList(mode="disabled")
+    scope, _ = config
+    if admin.id != scope.owner:
+        return InboxList(mode="disabled")
+    grants = await _grants(db, scope)
+    if _config() != config:
+        return InboxList(mode="disabled")
+    _prune(scope, grants)
+    return InboxList(
+        mode="legacy" if scope.project is not None else "registry",
+        projects=[_entry(project) for project in grants],
+    )
 
 
 class ProjectRequest(BaseModel):
@@ -296,7 +359,6 @@ async def remove_project(
     request: Request, response: Response, admin: User = Depends(require_admin_csrf),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    global _latest
     response.headers["Cache-Control"] = "private, no-store"
     _admin_scope(admin)
     data = await _body(request, ProjectRemoval)
@@ -310,5 +372,6 @@ async def remove_project(
     if result.scalar_one_or_none() is None:
         raise HTTPException(404, "Project not found")
     await db.commit()
-    if _latest and _latest.scope.owner == admin.id and _latest.grant_id == project_id:
-        _latest = None
+    for label, receipt in list(_receipts.items()):
+        if receipt.scope.owner == admin.id and receipt.grant_id == project_id:
+            del _receipts[label]

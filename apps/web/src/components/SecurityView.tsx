@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { StoredSecurityPanel } from "@/components/StoredSecurityPanel";
+import { ArtexInboxPicker } from "@/components/ArtexInboxPicker";
 import { ArtexProjectRegistry } from "@/components/ArtexProjectRegistry";
 import { ArtexStatusPanel } from "@/components/ArtexStatusPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, AuthResponse } from "@/lib/api";
-import { parseArtexInbox } from "@/lib/artex-preview";
+import { parseArtexInbox, requireInboxProject } from "@/lib/artex-preview";
 import { Locale, getMessages } from "@/lib/i18n";
 import { applyTheme, readInitialTheme } from "@/lib/theme";
 import { formatUtcTimestamp } from "@/lib/usage";
@@ -106,20 +107,20 @@ export function SecurityView() {
       if (current === generation.current) setBusy(false);
     }
   };
-  const loadArtexPreview = async () => {
+  const loadArtexPreview = async (project: string) => {
     if (busy) return;
     const current = ++generation.current;
     setBusy(true);
     setInboxNotice(null);
     try {
-      const inbox = parseArtexInbox(await apiFetch<unknown>("/admin/security/artex/preview", { cache: "no-store" }));
+      const inbox = parseArtexInbox(await apiFetch<unknown>("/admin/security/artex/preview?project=" + encodeURIComponent(project), { cache: "no-store" }));
       if (current !== generation.current) return;
       if (inbox.state === "disabled" || inbox.state === "waiting" || inbox.state === "expired") {
         setInboxNotice(inbox.state);
         return;
       }
       if (inbox.state !== "available") throw new Error("Invalid inbox");
-      setFindings(mergeSecurityFindings(findings, inbox.findings));
+      setFindings(mergeSecurityFindings(findings, requireInboxProject(inbox.findings, project)));
       setReviewed(false);
       setNotice(false);
       setError(false);
@@ -152,10 +153,9 @@ export function SecurityView() {
     <section className="rounded-lg border p-4 space-y-3 text-sm" style={panel}>
       <h2 className="font-semibold">{id ? "Inbox metadata ARTEX" : "ARTEX metadata inbox"}</h2>
       <p className="text-xs" style={muted}>{id
-        ? "Ambil satu batch metadata yang sudah dikirim operator dari VPS. Preview sementara di memori, dapat diambil selama 15 menit dan bisa hilang saat restart; bukan verifikasi temuan atau pemanggilan tool."
-        : "Load one metadata batch sent by the VPS operator. The in-memory inbox is readable for 15 minutes and may disappear on restart; no verification or tool calls."}</p>
-      <button type="button" className="ui-button ui-secondary text-xs" disabled={busy}
-        onClick={() => void loadArtexPreview()}>{id ? "Ambil preview ARTEX" : "Load ARTEX preview"}</button>
+        ? "Pilih proyek dan ambil batch metadata yang dikirim operator dari VPS. Preview sementara di memori, dapat diambil selama 15 menit dan bisa hilang saat restart; bukan verifikasi temuan atau pemanggilan tool."
+        : "Select a project and load the metadata batch sent by the VPS operator. The in-memory inbox is readable for 15 minutes and may disappear on restart; no verification or tool calls."}</p>
+      <ArtexInboxPicker locale={locale} busy={busy} onLoad={project => void loadArtexPreview(project)} />
       {inboxNotice && <p role={inboxNotice === "error" ? "alert" : "status"} className="text-xs" style={muted}>
         {inboxNotice === "loaded" ? (id ? "Preview dimuat. Tinjau sebelum menyimpan; duplikat identik diabaikan." : "Preview loaded. Review before saving; identical duplicates ignored.")
           : inboxNotice === "disabled" ? (id ? "Inbox belum diaktifkan untuk akun ini." : "Inbox is not enabled for this account.")

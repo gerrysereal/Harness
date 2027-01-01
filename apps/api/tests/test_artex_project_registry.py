@@ -23,7 +23,8 @@ async def test_registry_enforces_label_provenance_revocation_and_owner(
     client: AsyncClient, db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(route, "_latest", None)
+    monkeypatch.setattr(route, "_receipts", {})
+    monkeypatch.setattr(route, "_last_accepted", None)
     assert (await client.get(REGISTRY)).status_code == 401
     owner_cookies, csrf = await login(client, db_session_factory, "owner@example.com", admin=True)
     owner = (await client.get("/auth/me")).json()["user"]["id"]
@@ -98,7 +99,8 @@ async def test_registry_hard_capacity_and_multiple_project_labels(
     client: AsyncClient, db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(route, "_latest", None)
+    monkeypatch.setattr(route, "_receipts", {})
+    monkeypatch.setattr(route, "_last_accepted", None)
     _, csrf = await login(client, db_session_factory, "owner@example.com", admin=True)
     owner = (await client.get("/auth/me")).json()["user"]["id"]
     monkeypatch.setattr(route, "get_settings", lambda: Settings(
