@@ -40,7 +40,8 @@ async def test_inbox_is_scoped_bounded_expiring_and_not_persisted(
     client: AsyncClient, db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(route, "_latest", None)
+    monkeypatch.setattr(route, "_receipts", {})
+    monkeypatch.setattr(route, "_last_accepted", None)
     settings = Settings()
     monkeypatch.setattr(route, "get_settings", lambda: settings)
     assert (await client.get(GET)).status_code == 401

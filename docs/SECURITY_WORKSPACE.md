@@ -319,3 +319,24 @@ database and deploying both services:
 The same one-batch process-local inbox, TTL, upload size and review-before-save
 semantics apply across all registered projects. The sender never accesses the
 ARTEX API. Multiple workers and restarts can lose the pending preview.
+
+### Per-project metadata inbox (connector phase 4)
+
+Registry mode now retains up to 20 independent pending batches (one latest batch
+per registered project, max 64 KiB/100 entries each; at most 1.25 MiB serialized
+metadata per backend process, plus object overhead). The legacy ENV mode retains
+one inbox. No migration, extra service, model calls or automatic tool execution.
+
+The inbox list returns only project labels, reported counts and receipt state.
+In Security Workspace, refresh inboxes, select a project and load its preview.
+A different project's data is rejected before merging into the local preview.
+The existing explicit storage consent, 100-record preview cap, deduplication and
+synthetic persistence prohibition still apply. Clear the local preview when
+testing separate projects independently.
+
+Expiry is per batch (15 minutes); on access the server drops expired payloads and
+keeps only timestamps to show the expired state. Revoking registration or changing
+connector owner/token/source/mode discards corresponding pending data. The
+10-second acceptance interval remains connector-wide, not per project. Restarts
+and multi-worker routing can lose the in-memory batches. No additional environment
+variables or sender changes are required after connector phase 3.
