@@ -230,3 +230,37 @@ After deployment, the previous latest report should appear in history; run
 one fresh authorized health/ready check, refresh and verify both records.
 Failure/retest examples are tested offline with synthetic API fixtures; do not
 deliberately make production unhealthy or submit fabricated production reports.
+
+## Optional security-header regression contract
+
+The existing HTTPS GET QA runner now supports the fixed
+`header_policy: "api-security-v1"` on a check. It is a narrow expected-response
+contract, not a security scanner, and does not establish absence or presence
+of exploitable vulnerabilities. The profile requires nonempty CSP, a
+`nosniff` X-Content-Type-Options value, positive HSTS max-age, and unambiguous
+DENY or SAMEORIGIN X-Frame-Options. It checks expected HTTP status first;
+no response body is downloaded for this policy. CSP presence is not CSP
+strength evaluation, and this profile is only for endpoints where those
+headers are an explicitly expected contract.
+
+Use a distinct check ID for every endpoint/policy (and whenever expectations
+change). JSON checks and the header policy are mutually exclusive. One
+single GET checks all four headers; no discovery, redirects, credentials,
+raw response values, model calls, or added runtime dependencies.
+Only a fixed profile ID and enumerated failure codes are reported.
+A legacy status-only check with the same name cannot close a header-policy
+failure. Old reports still decode; no database schema migration.
+
+Add this check to the existing approved `harness` project's runner configuration
+(do not remove the health and ready checks):
+
+```json
+{"id":"headers-v1","url":"https://api.conduplex.my.id/healthz","expected_status":200,"header_policy":"api-security-v1"}
+```
+
+Deploy the updated backend and web, then update the runner code from the
+same commit. Reuse the existing dedicated QA runner token; no new ENV is
+required. On a subsequent authorized QA run, the header results appear in
+QA Workspace and History & Findings. A mismatch is a QA finding requiring
+review, not a verified vulnerability. Validate failures and retests using
+offline fixtures; never intentionally disable production security headers.
